@@ -16,7 +16,6 @@ use serenity::model::id::{ChannelId, GuildId};
 use serenity::model::voice::VoiceState;
 use serenity::prelude::{EventHandler, TypeMapKey};
 use songbird::serenity::SerenityInit;
-use songbird::Songbird;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -39,13 +38,6 @@ impl TypeMapKey for EngineKey {
     type Value = Arc<PlayerEngine>;
 }
 
-/// Songbird partilhado no TypeMap (para `leave` no autosair/shutdown).
-pub struct SongbirdKey;
-
-impl TypeMapKey for SongbirdKey {
-    type Value = Arc<Songbird>;
-}
-
 /// Config da instância dentro do TypeMap (o handler precisa do prefixo).
 pub struct InstanceConfig(pub BotConfig);
 
@@ -56,6 +48,7 @@ impl TypeMapKey for InstanceConfig {
 struct Handler {
     bot: BotId,
     prefix: char,
+    state: PlaybackState,
 }
 
 impl Handler {
@@ -81,7 +74,7 @@ impl Handler {
             .try_read()
             .ok()
             .and_then(|d| d.get::<EngineKey>().cloned())
-            .expect("PlayerEngine no TypeMap")
+            .expect("PlayerEngine criado no ready")
     }
 
     /// Canal de voz do autor (via cache; `None` = fora de canal de voz).
@@ -93,6 +86,14 @@ impl Handler {
         ctx.cache
             .guild(guild_id)
             .and_then(|g| g.voice_states.get(&user).and_then(|v| v.channel_id))
+    }
+
+    /// Canal onde o bot está (via songbird; `None` = fora de canal).
+    async fn bot_voice_channel(ctx: &Context, guild_id: GuildId) -> Option<ChannelId> {
+        let sb = songbird::get(ctx).await?;
+        let call = sb.get(guild_id)?;
+        let guard = call.try_lock().ok()?;
+        guard.current_channel().map(|sc| ChannelId::new(sc.0.get()))
     }
 
     async fn handle_command(&self, ctx: &Context, msg: &Message) -> bool {
@@ -179,8 +180,18 @@ impl Handler {
                 let Some(guild_id) = msg.guild_id else {
                     return true;
                 };
-                let vc =
-                    Self::author_voice(ctx, guild_id, msg.author.id).unwrap_or(ChannelId::new(0));
+                // Canal para continuar tocando: o do autor, ou o do bot
+                // (skip sem estar no canal ainda avança a fila).
+                let vc = match Self::author_voice(ctx, guild_id, msg.author.id) {
+                    Some(c) => c,
+                    None => match Self::bot_voice_channel(ctx, guild_id).await {
+                        Some(c) => c,
+                        None => {
+                            let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                            return true;
+                        }
+                    },
+                };
                 match engine.skip(guild_id, vc).await {
                     Ok(true) => {
                         let _ = msg.channel_id.say(&ctx.http, "⏭ Pulada.").await;
@@ -292,17 +303,15 @@ impl Handler {
     /// Sai do canal e limpa a fila quando todos os humanos saírem.
     async fn maybe_autoleave(ctx: &Context, old: &Option<VoiceState>, new: &VoiceState) {
         let Some(guild_id) = new.guild_id else { return };
-        // Canal do bot (cache do songbird via TypeMap).
-        let bot_channel: Option<ChannelId> = {
-            let data = ctx.data.read().await;
-            data.get::<SongbirdKey>().and_then(|sb| {
-                sb.get(guild_id).and_then(|call| {
-                    call.try_lock()
-                        .ok()
-                        .and_then(|c| c.current_channel().map(|sc| ChannelId::new(sc.0.get())))
-                })
+        // Canal do bot (songbird registrado no TypeMap pelo register_songbird).
+        let songbird = songbird::get(ctx).await;
+        let bot_channel: Option<ChannelId> = songbird.as_ref().and_then(|sb| {
+            sb.get(guild_id).and_then(|call| {
+                call.try_lock()
+                    .ok()
+                    .and_then(|c| c.current_channel().map(|sc| ChannelId::new(sc.0.get())))
             })
-        };
+        });
         let Some(bot_vc) = bot_channel else { return };
         // Alguém SAIU do canal do bot?
         let left_bot_channel = old.as_ref().and_then(|o| o.channel_id) == Some(bot_vc)
@@ -333,8 +342,21 @@ impl Handler {
 
 #[async_trait]
 impl EventHandler for Handler {
-    async fn ready(&self, _ctx: Context, ready: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         info!(bot = self.bot.name(), user = %ready.user.name, "online");
+        // O songbird registrado via `register_songbird()` é inicializado pelo
+        // gateway neste ponto (`initialise_client_data` já rodou) — o engine
+        // usa ESSA instância, nunca uma `Songbird::serenity()` órfã.
+        if let Some(songbird) = songbird::get(&ctx).await {
+            let engine = PlayerEngine::new(self.bot, songbird, self.state.clone());
+            let mut data = ctx.data.write().await;
+            data.insert::<EngineKey>(engine);
+        } else {
+            warn!(
+                bot = self.bot.name(),
+                "songbird ausente no ready — play indisponível"
+            );
+        }
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
@@ -363,26 +385,20 @@ pub async fn run_client(cfg: BotConfig, state: PlaybackState) -> Result<()> {
     let handler = Handler {
         bot: cfg.bot,
         prefix: cfg.prefix,
+        state,
     };
-    let mut client = serenity::Client::builder(&cfg.token, intents)
+    let client = serenity::Client::builder(&cfg.token, intents)
         .event_handler(handler)
         .register_songbird()
         .type_map_insert::<BootInstant>(started_at)
         .type_map_insert::<InstanceConfig>(cfg.clone())
         .await?;
-    // Songbird + engine no TypeMap (o handler usa para tocar/sair).
-    {
-        let songbird = Songbird::serenity();
-        let engine = PlayerEngine::new(cfg.bot, songbird.clone(), state);
-        let mut data = client.data.write().await;
-        data.insert::<SongbirdKey>(songbird);
-        data.insert::<EngineKey>(engine);
-    }
     info!(bot = cfg.bot.name(), prefix = %cfg.prefix, "conectando…");
 
     // Shutdown limpo: SIGINT/SIGTERM → para o cliente (o Drop do motor mata
     // os filhos via ChildGuard; o leave é feito pelo `stop` do autosair ou
     // pelo encerramento do processo).
+    let mut client = client;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let mut shutdown_tx = Some(shutdown_tx);
     let shard_manager = client.shard_manager.clone();
