@@ -89,7 +89,7 @@ impl PlayerEngine {
 
     /// Inicia a faixa atual (`queue[0]`): stream otimista + metadado paralelo.
     async fn start_current(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         guild_id: GuildId,
         channel_id: ChannelId,
         t_cmd: Instant,
@@ -101,62 +101,51 @@ impl PlayerEngine {
             .next()
             .context("fila vazia ao iniciar")?;
         let gen = self.state.generation(self.bot, guild_id.get());
-        // 2) Metadado completo PRIMEIRO (Fase 1: resolve antes do ffmpeg para
-        // ter URL direta + headers; o "paralelo" é join||resolve via tasks).
-        // O play-com-fila-vazia ainda é rápido: yt-dlp roda junto do join.
+
+        // 1) Join primeiro (rápido: ~1 s). O stream sobe IMEDIATO com o que
+        // já se sabe; o metadado (yt-dlp, ~15 s) roda em paralelo e atualiza
+        // título/duração sem interromper o áudio (igual ao JS otimista).
         let t_join = Instant::now();
-        let (join_res, resolve_res) = tokio::join!(
-            crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id),
-            resolve_track(&cur.query, &cur.requested_by),
-        );
-        let handler_lock = join_res?;
+        let handler_lock =
+            crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id).await?;
         info!(
             "[perf] join concluído em {:?} (desde comando: {:?})",
             t_join.elapsed(),
             t_cmd.elapsed()
         );
-        let resolved = resolve_res?;
-        info!(
-            bot = self.bot.name(),
-            "[perf] yt-dlp terminado: '{}' ({}s)",
-            resolved.track.title,
-            resolved.track.duration.unwrap_or(-1.0)
-        );
-        // Atualiza a fila com os metadados reais (bump de geração).
-        let gen = self
-            .state
-            .resolve_current(self.bot, guild_id.get(), resolved.track.clone())
-            .unwrap_or(gen);
-        let (stream_url, headers) = match &resolved.stream {
-            Some(s) => (s.url.clone(), s.headers.clone()),
-            None => (resolved.track.url.clone(), None),
-        };
 
-        // 3) ffmpeg (URL direta + headers) → AudioSource → RawAdapter → play.
+        // 2) Stream otimista imediato (URL canônica ou `ytsearch1:termo` —
+        // o ffmpeg resolve direto no googlevideo em ~1-2 s).
+        let is_url = cur.query.starts_with("http://") || cur.query.starts_with("https://");
+        let stream_target = if !cur.url.is_empty() {
+            cur.url.clone()
+        } else if is_url {
+            cur.query.clone()
+        } else {
+            format!("ytsearch1:{}", cur.query)
+        };
         let t_stream = Instant::now();
-        let (stdout, guard) =
-            match crate::audio::source::spawn_ffmpeg(&stream_url, headers.as_deref()) {
-                Ok((out, ff)) => {
+        let (stdout, guard) = match crate::audio::source::spawn_ffmpeg(&stream_target, None) {
+            Ok((out, ff)) => {
+                let mut g = ChildGuard::new(&cur.query);
+                g.set_ffmpeg(ff);
+                (out, g)
+            }
+            Err(e) => {
+                // Fallback UMA vez: yt-dlp -o - | ffmpeg (só se parecer 403).
+                let msg = format!("{e:#}");
+                if msg.contains("403") || msg.contains("Forbidden") {
+                    warn!("ffmpeg 403 — fallback yt-dlp -o - (1x)");
+                    let (yt, out, ff) = crate::audio::source::spawn_fallback(&stream_target)?;
                     let mut g = ChildGuard::new(&cur.query);
                     g.set_ffmpeg(ff);
+                    g.set_fallback_ytdlp(yt);
                     (out, g)
+                } else {
+                    return Err(e);
                 }
-                Err(e) => {
-                    // Fallback UMA vez: yt-dlp -o - | ffmpeg (só se parecer 403).
-                    let msg = format!("{e:#}");
-                    if msg.contains("403") || msg.contains("Forbidden") {
-                        warn!("ffmpeg 403 — fallback yt-dlp -o - (1x)");
-                        let (yt, out, ff) =
-                            crate::audio::source::spawn_fallback(&resolved.track.url)?;
-                        let mut g = ChildGuard::new(&cur.query);
-                        g.set_ffmpeg(ff);
-                        g.set_fallback_ytdlp(yt);
-                        (out, g)
-                    } else {
-                        return Err(e);
-                    }
-                }
-            };
+            }
+        };
         let gains = LiveGains::new();
         let source = AudioSource::new(stdout, gains.clone());
         let adapter = RawAdapter::new(source, 48_000, 2);
@@ -173,7 +162,7 @@ impl PlayerEngine {
             handler.play(songbird_track)
         };
         // Evento End → avança a fila SE a geração ainda for a atual.
-        let engine = self.clone();
+        let engine = Arc::clone(self);
         struct EndHandler {
             engine: Arc<PlayerEngine>,
             guild_id: GuildId,
@@ -223,6 +212,33 @@ impl PlayerEngine {
             "[perf] faixa tocando em {:?} (desde comando)",
             t_cmd.elapsed()
         );
+
+        // 3) Metadado em paralelo: quando o yt-dlp terminar (~15 s), atualiza
+        // título/duração na fila (bump de geração) sem tocar no stream.
+        // O guard fica no live (não mover para a task).
+        let engine2 = self.clone();
+        let query = cur.query.clone();
+        let requested_by = cur.requested_by.clone();
+        let bot = self.bot;
+        let gid = guild_id.get();
+        tokio::spawn(async move {
+            let t_meta = Instant::now();
+            match resolve_track(&query, &requested_by).await {
+                Ok(resolved) => {
+                    info!(
+                        bot = bot.name(),
+                        "[perf] yt-dlp terminado: '{}' ({}s) em {:?}",
+                        resolved.track.title,
+                        resolved.track.duration.unwrap_or(-1.0),
+                        t_meta.elapsed()
+                    );
+                    if let Some(g) = engine2.state.resolve_current(bot, gid, resolved.track) {
+                        info!("[perf] metadado tardio aplicado (gen={g})");
+                    }
+                }
+                Err(e) => warn!("metadado tardio falhou: {e:#}"),
+            }
+        });
         Ok(())
     }
 
