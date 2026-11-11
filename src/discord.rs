@@ -158,7 +158,7 @@ impl Handler {
                     return true;
                 }
                 match engine
-                    .play(guild_id, vc, args, msg.author.name.clone())
+                    .play(guild_id, vc, msg.channel_id, args, msg.author.name.clone())
                     .await
                 {
                     Ok(PlayOutcome::Started) => {
@@ -192,7 +192,7 @@ impl Handler {
                         }
                     },
                 };
-                match engine.skip(guild_id, vc).await {
+                match engine.skip(guild_id, vc, msg.channel_id).await {
                     Ok(true) => {
                         let _ = msg.channel_id.say(&ctx.http, "⏭ Pulada.").await;
                     }
@@ -348,7 +348,8 @@ impl EventHandler for Handler {
         // gateway neste ponto (`initialise_client_data` já rodou) — o engine
         // usa ESSA instância, nunca uma `Songbird::serenity()` órfã.
         if let Some(songbird) = songbird::get(&ctx).await {
-            let engine = PlayerEngine::new(self.bot, songbird, self.state.clone());
+            let engine =
+                PlayerEngine::new(self.bot, songbird, ctx.http.clone(), self.state.clone());
             let mut data = ctx.data.write().await;
             data.insert::<EngineKey>(engine);
         } else {

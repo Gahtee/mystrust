@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use serenity::http::Http;
 use serenity::model::id::{ChannelId, GuildId};
 use songbird::events::{Event, EventContext, TrackEvent};
 use songbird::input::RawAdapter;
@@ -30,21 +31,56 @@ struct LivePlayback {
     #[allow(dead_code)]
     gains: Arc<LiveGains>,
     generation: u64,
+    /// Quando a faixa começou (para detectar End precoce = erro).
+    started_at: Instant,
+    /// Título resolvido (para a mensagem de erro).
+    track_title: String,
+    /// Duração esperada em segundos (None = desconhecida/live).
+    expected_duration: Option<f64>,
+}
+
+/// Faixa que terminou em menos que isso sem ter produzido áudio = erro,
+/// não "fim natural". O ffmpeg que falha ao abrir a URL (watch URL,
+/// 403, rede) fecha o stdout em ms; o symphonia vê EOF e o songbird
+/// dispara End — sem este guarda, o bot sairia do canal em silêncio.
+pub const MIN_PLAY_SECONDS: f64 = 2.0;
+
+/// Decide se um End é erro: terminou antes de `MIN_PLAY_SECONDS` mas a faixa
+/// deveria durar mais (ou tem duração desconhecida e mal começou).
+/// Função pura para teste unitário.
+#[must_use]
+pub fn is_premature_end(elapsed_secs: f64, expected_duration: Option<f64>) -> bool {
+    if elapsed_secs >= MIN_PLAY_SECONDS {
+        return false;
+    }
+    match expected_duration {
+        // Faixa curta de verdade (< 2 s): fim natural.
+        Some(d) if d <= MIN_PLAY_SECONDS => false,
+        // Deveria durar mais (ou duração desconhecida) mas acabou em < 2 s.
+        _ => true,
+    }
 }
 
 /// Motor: um por processo (partilhado entre guilds do MESMO bot).
 pub struct PlayerEngine {
     bot: BotId,
     songbird: Arc<Songbird>,
+    http: Arc<Http>,
     state: PlaybackState,
 }
 
 impl PlayerEngine {
     #[must_use]
-    pub fn new(bot: BotId, songbird: Arc<Songbird>, state: PlaybackState) -> Arc<Self> {
+    pub fn new(
+        bot: BotId,
+        songbird: Arc<Songbird>,
+        http: Arc<Http>,
+        state: PlaybackState,
+    ) -> Arc<Self> {
         Arc::new(Self {
             bot,
             songbird,
+            http,
             state,
         })
     }
@@ -63,6 +99,7 @@ impl PlayerEngine {
         self: &Arc<Self>,
         guild_id: GuildId,
         channel_id: ChannelId,
+        text_channel: ChannelId,
         query: String,
         requested_by: String,
     ) -> Result<PlayOutcome> {
@@ -81,17 +118,18 @@ impl PlayerEngine {
         if !was_empty {
             return Ok(PlayOutcome::Queued { position: pos });
         }
-        self.clone()
-            .start_current(guild_id, channel_id, t_cmd)
+        self.start_current(guild_id, channel_id, text_channel, t_cmd)
             .await?;
         Ok(PlayOutcome::Started)
     }
 
-    /// Inicia a faixa atual (`queue[0]`): stream otimista + metadado paralelo.
+    /// Inicia a faixa atual (`queue[0]`): join + resolve em paralelo, depois
+    /// ffmpeg na URL direta. End precoce (< 2 s) vira erro com mensagem.
     async fn start_current(
         self: &Arc<Self>,
         guild_id: GuildId,
         channel_id: ChannelId,
+        text_channel: ChannelId,
         t_cmd: Instant,
     ) -> Result<()> {
         let cur = self
@@ -102,50 +140,62 @@ impl PlayerEngine {
             .context("fila vazia ao iniciar")?;
         let gen = self.state.generation(self.bot, guild_id.get());
 
-        // 1) Join primeiro (rápido: ~1 s). O stream sobe IMEDIATO com o que
-        // já se sabe; o metadado (yt-dlp, ~15 s) roda em paralelo e atualiza
-        // título/duração sem interromper o áudio (igual ao JS otimista).
+        // 1) Join + resolve em paralelo: UMA chamada de yt-dlp devolve
+        // metadado + URL de stream + http_headers. O ffmpeg SÓ abre URL
+        // direta de mídia (googlevideo) — nunca watch URL nem `ytsearch1:`.
         let t_join = Instant::now();
-        let handler_lock =
-            crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id).await?;
+        let (join_res, resolve_res) = tokio::join!(
+            crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id),
+            resolve_track(&cur.query, &cur.requested_by),
+        );
+        let handler_lock = join_res?;
         info!(
             "[perf] join concluído em {:?} (desde comando: {:?})",
             t_join.elapsed(),
             t_cmd.elapsed()
         );
-
-        // 2) Stream otimista imediato (URL canônica ou `ytsearch1:termo` —
-        // o ffmpeg resolve direto no googlevideo em ~1-2 s).
-        let is_url = cur.query.starts_with("http://") || cur.query.starts_with("https://");
-        let stream_target = if !cur.url.is_empty() {
-            cur.url.clone()
-        } else if is_url {
-            cur.query.clone()
-        } else {
-            format!("ytsearch1:{}", cur.query)
+        let resolved = resolve_res?;
+        info!(
+            bot = self.bot.name(),
+            "[perf] yt-dlp terminado: '{}' ({}s)",
+            resolved.track.title,
+            resolved.track.duration.unwrap_or(-1.0)
+        );
+        // Atualiza a fila com os metadados reais (bump de geração).
+        let gen = self
+            .state
+            .resolve_current(self.bot, guild_id.get(), resolved.track.clone())
+            .unwrap_or(gen);
+        let (stream_url, headers) = match &resolved.stream {
+            Some(s) => (s.url.clone(), s.headers.clone()),
+            None => (resolved.track.url.clone(), None),
         };
+
+        // 2) ffmpeg (URL direta + headers) → AudioSource → RawAdapter → play.
         let t_stream = Instant::now();
-        let (stdout, guard) = match crate::audio::source::spawn_ffmpeg(&stream_target, None) {
-            Ok((out, ff)) => {
-                let mut g = ChildGuard::new(&cur.query);
-                g.set_ffmpeg(ff);
-                (out, g)
-            }
-            Err(e) => {
-                // Fallback UMA vez: yt-dlp -o - | ffmpeg (só se parecer 403).
-                let msg = format!("{e:#}");
-                if msg.contains("403") || msg.contains("Forbidden") {
-                    warn!("ffmpeg 403 — fallback yt-dlp -o - (1x)");
-                    let (yt, out, ff) = crate::audio::source::spawn_fallback(&stream_target)?;
+        let (stdout, guard) =
+            match crate::audio::source::spawn_ffmpeg(&stream_url, headers.as_deref()) {
+                Ok((out, ff)) => {
                     let mut g = ChildGuard::new(&cur.query);
                     g.set_ffmpeg(ff);
-                    g.set_fallback_ytdlp(yt);
                     (out, g)
-                } else {
-                    return Err(e);
                 }
-            }
-        };
+                Err(e) => {
+                    // Fallback UMA vez: yt-dlp -o - | ffmpeg (só se parecer 403).
+                    let msg = format!("{e:#}");
+                    if msg.contains("403") || msg.contains("Forbidden") {
+                        warn!("ffmpeg 403 — fallback yt-dlp -o - (1x)");
+                        let (yt, out, ff) =
+                            crate::audio::source::spawn_fallback(&resolved.track.url)?;
+                        let mut g = ChildGuard::new(&cur.query);
+                        g.set_ffmpeg(ff);
+                        g.set_fallback_ytdlp(yt);
+                        (out, g)
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
         let gains = LiveGains::new();
         let source = AudioSource::new(stdout, gains.clone());
         let adapter = RawAdapter::new(source, 48_000, 2);
@@ -167,6 +217,7 @@ impl PlayerEngine {
             engine: Arc<PlayerEngine>,
             guild_id: GuildId,
             channel_id: ChannelId,
+            text_channel: ChannelId,
             generation: u64,
         }
         #[serenity::async_trait]
@@ -175,9 +226,10 @@ impl PlayerEngine {
                 let engine = self.engine.clone();
                 let gid = self.guild_id;
                 let cid = self.channel_id;
+                let tcid = self.text_channel;
                 let gen = self.generation;
                 tokio::spawn(async move {
-                    engine.on_track_end(gid, cid, gen).await;
+                    engine.on_track_end(gid, cid, tcid, gen).await;
                 });
                 None
             }
@@ -188,6 +240,7 @@ impl PlayerEngine {
                 engine,
                 guild_id,
                 channel_id,
+                text_channel,
                 generation: gen,
             },
         );
@@ -201,6 +254,9 @@ impl PlayerEngine {
             live.insert(
                 guild_id.get(),
                 LivePlayback {
+                    started_at: Instant::now(),
+                    track_title: resolved.track.title.clone(),
+                    expected_duration: resolved.track.duration,
                     guard,
                     handle,
                     gains,
@@ -212,53 +268,75 @@ impl PlayerEngine {
             "[perf] faixa tocando em {:?} (desde comando)",
             t_cmd.elapsed()
         );
-
-        // 3) Metadado em paralelo: quando o yt-dlp terminar (~15 s), atualiza
-        // título/duração na fila (bump de geração) sem tocar no stream.
-        // O guard fica no live (não mover para a task).
-        let engine2 = self.clone();
-        let query = cur.query.clone();
-        let requested_by = cur.requested_by.clone();
-        let bot = self.bot;
-        let gid = guild_id.get();
-        tokio::spawn(async move {
-            let t_meta = Instant::now();
-            match resolve_track(&query, &requested_by).await {
-                Ok(resolved) => {
-                    info!(
-                        bot = bot.name(),
-                        "[perf] yt-dlp terminado: '{}' ({}s) em {:?}",
-                        resolved.track.title,
-                        resolved.track.duration.unwrap_or(-1.0),
-                        t_meta.elapsed()
-                    );
-                    if let Some(g) = engine2.state.resolve_current(bot, gid, resolved.track) {
-                        info!("[perf] metadado tardio aplicado (gen={g})");
-                    }
-                }
-                Err(e) => warn!("metadado tardio falhou: {e:#}"),
-            }
-        });
         Ok(())
     }
 
     /// Fim de faixa: se a geração ainda for a atual, remove `queue[0]` e toca
     /// a próxima; se a fila esvaziou, sai do canal. Eventos velhos = no-op.
-    async fn on_track_end(self: Arc<Self>, guild_id: GuildId, channel_id: ChannelId, gen: u64) {
+    /// End precoce (< 2 s sem áudio) = ERRO: avisa no texto e só então limpa.
+    async fn on_track_end(
+        self: Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        gen: u64,
+    ) {
         let cur_gen = self.state.generation(self.bot, guild_id.get());
         if cur_gen != gen {
             info!("[perf] End ignorado (gen velha {gen} != atual {cur_gen})");
             return;
         }
+        // Captura dados do live ANTES do stop (para a mensagem de erro).
+        let (elapsed, title, expected) = {
+            let live = Self::live_guard();
+            let live = live.lock().await;
+            match live.get(&guild_id.get()) {
+                Some(l) => (
+                    l.started_at.elapsed(),
+                    l.track_title.clone(),
+                    l.expected_duration,
+                ),
+                None => (std::time::Duration::from_secs(999), String::new(), None),
+            }
+        };
         self.stop_live(guild_id).await;
         self.state.pop_front(self.bot, guild_id.get());
+        if is_premature_end(elapsed.as_secs_f64(), expected) {
+            warn!(
+                bot = self.bot.name(),
+                "[perf] ERRO: faixa '{}' terminou em {:?} (esperado {:?}s) — ffmpeg falhou?",
+                title,
+                elapsed,
+                expected
+            );
+            // Nunca sair em silêncio: avisa no canal de texto.
+            let _ = text_channel
+                .say(
+                    &self.http,
+                    format!(
+                        "❌ A faixa \"{title}\" falhou antes de tocar (durou {d:.1}s). Tente de novo ou outra música.",
+                        d = elapsed.as_secs_f64()
+                    ),
+                )
+                .await;
+            // Continua a fila (se houver próxima) em vez de sair mudo.
+            if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
+                crate::voice::leave_channel(&self.songbird, guild_id).await;
+            } else if let Err(e) = self
+                .start_current(guild_id, channel_id, text_channel, Instant::now())
+                .await
+            {
+                warn!("falha ao avançar fila após erro: {e:#}");
+            }
+            return;
+        }
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             crate::voice::leave_channel(&self.songbird, guild_id).await;
             info!("[perf] fila esgotada — saiu do canal");
             return;
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, Instant::now())
+            .start_current(guild_id, channel_id, text_channel, Instant::now())
             .await
         {
             warn!("falha ao avançar fila: {e:#}");
@@ -266,7 +344,12 @@ impl PlayerEngine {
     }
 
     /// `skip`: mata a faixa atual e avança. Retorna `true` se havia algo.
-    pub async fn skip(self: &Arc<Self>, guild_id: GuildId, channel_id: ChannelId) -> Result<bool> {
+    pub async fn skip(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+    ) -> Result<bool> {
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             return Ok(false);
         }
@@ -278,8 +361,7 @@ impl PlayerEngine {
             crate::voice::leave_channel(&self.songbird, guild_id).await;
             return Ok(true);
         }
-        self.clone()
-            .start_current(guild_id, channel_id, Instant::now())
+        self.start_current(guild_id, channel_id, text_channel, Instant::now())
             .await?;
         Ok(true)
     }
@@ -338,4 +420,25 @@ impl PlayerEngine {
 pub enum PlayOutcome {
     Started,
     Queued { position: usize },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premature_end_cases() {
+        // Fim natural: tocou mais de 2 s.
+        assert!(!is_premature_end(5.0, Some(213.0)));
+        assert!(!is_premature_end(2.0, Some(213.0)));
+        // Faixa curta de verdade (< 2 s): fim natural.
+        assert!(!is_premature_end(1.5, Some(1.5)));
+        // Erro: deveria durar minutos mas acabou em ms (ffmpeg falhou).
+        assert!(is_premature_end(0.3, Some(213.0)));
+        assert!(is_premature_end(0.0, Some(182.0)));
+        // Erro: duração desconhecida (live?) mas morreu no primeiro segundo.
+        assert!(is_premature_end(0.8, None));
+        // Passou de 2 s mesmo sem duração conhecida: fim natural.
+        assert!(!is_premature_end(3.0, None));
+    }
 }
