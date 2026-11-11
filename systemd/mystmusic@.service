@@ -1,0 +1,19 @@
+[Unit]
+Description=MystMusic %i (bot de música Discord, Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mystmusic
+WorkingDirectory=/opt/mystmusic
+# Instância via arquivo: mystmusic@myst1 usa .env.myst1, mystmusic@myst2 usa .env.myst2.
+Environment=DOTENV_FILE=/opt/mystmusic/.env.%i
+ExecStart=/opt/mystmusic/target/release/mystmusic
+Restart=on-failure
+RestartSec=5
+# `botmorreu` (dono) encerra o processo; o systemd reinicia sozinho (sem pm2).
+# Sem sandbox rígido aqui: yt-dlp/ffmpeg precisam de rede + /tmp.
+
+[Install]
+WantedBy=multi-user.target

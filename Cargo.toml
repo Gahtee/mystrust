@@ -1,0 +1,29 @@
+[package]
+name = "mystmusic"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+description = "MystMusic — bot de música para Discord (Rust)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 2
+strip = true
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["full"] }
+serenity = { version = "=0.12.5", default-features = false, features = ["client", "gateway", "rustls_backend", "cache", "model", "http", "voice_model"] }
+songbird = { version = "=0.6.1", default-features = false, features = ["driver", "gateway", "rustls", "serenity", "tungstenite"] }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+dotenvy = "=0.15.7"
+symphonia = { version = "=0.5.2", default-features = false, features = ["pcm", "aac", "mp3", "vorbis"] }
+anyhow = "=1.0.104"
+thiserror = "=2.0.21"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["full"] }

@@ -1,0 +1,9 @@
+[Unit]
+Description=Atualiza yt-dlp diariamente (MystMusic)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+/target/
+db/*.db
+db/*.sqlite*
+db/*.wal
+db/*.shm
+.env
+.env.*
+!.env.example
+!.env.myst1.example
+!.env.myst2.example
+cookies.txt

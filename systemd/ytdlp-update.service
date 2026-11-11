@@ -1,0 +1,7 @@
+[Unit]
+Description=Atualiza yt-dlp (MystMusic)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/yt-dlp -U
+Nice=10
