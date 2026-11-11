@@ -3,5 +3,7 @@ pub mod config;
 pub mod db;
 pub mod discord;
 pub mod format;
+pub mod player;
+pub mod resolve;
 pub mod state;
 pub mod voice;
