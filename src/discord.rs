@@ -40,18 +40,27 @@ struct Handler {
 }
 
 impl Handler {
-    /// Responde `ping`/`pong`. Retorna `true` se a mensagem era um comando
-    /// conhecido (mesmo que a execução falhe depois).
+    /// Extrai o corpo do comando se a mensagem começa com o prefixo.
+    /// `"!ping x"` com prefixo `!` → `Some("ping x")`; `".ping"` → `None`.
+    #[must_use]
+    pub fn strip_prefix(prefix: char, content: &str) -> Option<&str> {
+        content
+            .trim()
+            .strip_prefix(prefix)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+    }
+
+    /// Normaliza `"!Ping"` → `"ping"` (primeira palavra, minúscula).
+    #[must_use]
+    pub fn command_name(body: &str) -> &str {
+        body.split_whitespace().next().unwrap_or("")
+    }
     async fn handle_command(&self, ctx: &Context, msg: &Message) -> bool {
-        let content = msg.content.trim();
-        // Prefixo + normalização: "!ping" e ".ping" viram "ping".
-        let body = match content.strip_prefix(self.prefix) {
-            Some(b) => b.trim(),
-            None => return false,
+        let Some(body) = Self::strip_prefix(self.prefix, &msg.content) else {
+            return false;
         };
-        let mut parts = body.split_whitespace();
-        let cmd = parts.next().unwrap_or("");
-        match cmd.to_ascii_lowercase().as_str() {
+        match Self::command_name(body).to_ascii_lowercase().as_str() {
             "ping" => {
                 let now = Instant::now();
                 let boot = {
@@ -131,5 +140,32 @@ pub const fn expected_prefix(bot: BotId) -> char {
     match bot {
         BotId::Myst1 => '!',
         BotId::Myst2 => '.',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_routing_myst1_bang_myst2_dot() {
+        // myst1 escuta `!`, myst2 escuta `.`; ambos normalizam p/ mesmo nome.
+        assert_eq!(Handler::strip_prefix('!', "!ping"), Some("ping"));
+        assert_eq!(Handler::strip_prefix('.', ".ping"), Some("ping"));
+        assert_eq!(Handler::strip_prefix('!', ".ping"), None);
+        assert_eq!(Handler::strip_prefix('.', "!ping"), None);
+        assert_eq!(Handler::strip_prefix('!', "!"), None);
+        assert_eq!(Handler::strip_prefix('!', "  !queue  "), Some("queue"));
+        assert_eq!(Handler::command_name("Ping arg"), "Ping");
+        assert_eq!(
+            Handler::command_name("playnext x").to_ascii_lowercase(),
+            "playnext"
+        );
+    }
+
+    #[test]
+    fn expected_prefixes_match_bot() {
+        assert_eq!(expected_prefix(BotId::Myst1), '!');
+        assert_eq!(expected_prefix(BotId::Myst2), '.');
     }
 }

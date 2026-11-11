@@ -58,6 +58,7 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    info!("[perf] spike boot");
     let _ = dotenvy::from_path(
         std::env::var("DOTENV_FILE").unwrap_or_else(|_| ".env.spike".to_string()),
     );
@@ -87,12 +88,17 @@ async fn main() -> Result<()> {
         })
         .register_songbird()
         .await?;
-    let manager = ready_rx.await.context("gateway não ficou pronto")?;
-
-    // Roda o cliente em background e faz o spike na thread principal.
+    info!("[perf] client construído, iniciando gateway");
+    // `client.start()` precisa rodar para o gateway conectar; o `ready`
+    // entrega o manager pelo oneshot.
     let shard = tokio::spawn(async move {
         let _ = client.start().await;
     });
+    let manager = tokio::time::timeout(Duration::from_secs(90), ready_rx)
+        .await
+        .context("timeout de 90 s esperando gateway ready")?
+        .context("gateway não ficou pronto")?;
+    info!("[perf] gateway ready");
 
     let t0 = Instant::now();
     let handler_lock = manager
