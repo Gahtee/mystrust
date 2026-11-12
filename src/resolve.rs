@@ -20,8 +20,17 @@ pub const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Monta os argumentos de metadado de faixa única. `query` pode ser URL ou
 /// texto (nesse caso vira `ytsearch1:termo`).
+///
+/// SEM `--sleep-requests` (é metadado unitário, não set/playlist — economiza
+/// ~4 s de sleeps forçados entre as 4 requisições de player API).
+/// `js_runtimes`: flags `--js-runtimes` prontas (ex. `deno:/abs/path`,
+/// `node`); o yt-dlp tenta na ordem e cai para o próximo se falhar.
 #[must_use]
-pub fn single_track_args(query: &str, cookies_path: Option<&str>) -> Vec<String> {
+pub fn single_track_args(
+    query: &str,
+    cookies_path: Option<&str>,
+    js_runtimes: &[String],
+) -> Vec<String> {
     let is_url = query.starts_with("http://") || query.starts_with("https://");
     let target = if is_url {
         query.to_string()
@@ -45,10 +54,6 @@ pub fn single_track_args(query: &str, cookies_path: Option<&str>) -> Vec<String>
             "fragment:exp=1:10",
             "--socket-timeout",
             "30",
-            "--sleep-requests",
-            "1",
-            "--js-runtimes",
-            "node",
             "--no-playlist",
             "-f",
             "bestaudio[acodec=opus]/bestaudio/best",
@@ -58,8 +63,42 @@ pub fn single_track_args(query: &str, cookies_path: Option<&str>) -> Vec<String>
         .iter()
         .map(ToString::to_string),
     );
+    for rt in js_runtimes {
+        args.push("--js-runtimes".into());
+        args.push(rt.clone());
+    }
+    if js_runtimes.is_empty() {
+        // Segurança: nunca sem runtime (o challenge falharia de outro jeito).
+        args.push("--js-runtimes".into());
+        args.push("node".into());
+    }
     args.push(target);
     args
+}
+
+/// Runtimes JS na ordem de preferência: deno (caminho absoluto via
+/// `DENO_PATH`, ex. `/home/gahtee/.deno/bin/deno`) primeiro, node de reserva.
+/// Caminho absoluto = não depende de PATH/HOME do serviço systemd. Se o deno
+/// faltar, cai para node e o chamador registra aviso.
+#[must_use]
+pub fn js_runtimes() -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    if let Ok(p) = std::env::var("DENO_PATH") {
+        let p = p.trim().to_string();
+        if !p.is_empty() && Path::new(&p).exists() {
+            out.push(format!("deno:{p}"));
+        }
+    }
+    out.push("node".into());
+    out
+}
+
+/// Detecta se o deno configurado existe (para o aviso de fallback).
+#[must_use]
+pub fn deno_available() -> bool {
+    std::env::var("DENO_PATH")
+        .map(|p| Path::new(p.trim()).exists())
+        .unwrap_or(false)
 }
 
 /// Resposta JSON do `yt-dlp --dump-single-json` (só os campos usados).
@@ -302,7 +341,11 @@ pub async fn resolve_track(query: &str, requested_by: &str) -> Result<ResolvedTr
     anyhow::ensure!(!query.is_empty(), "query vazia");
     let cookies = Path::new("cookies.txt");
     let cookies_path = cookies.exists().then_some("cookies.txt");
-    let args = single_track_args(query, cookies_path);
+    let runtimes = js_runtimes();
+    if !deno_available() {
+        warn!("DENO_PATH ausente ou inválido — usando node (mais lento no challenge)");
+    }
+    let args = single_track_args(query, cookies_path, &runtimes);
     let t0 = std::time::Instant::now();
     let out = tokio::time::timeout(YTDLP_TIMEOUT, async {
         Command::new("yt-dlp")
@@ -336,16 +379,31 @@ mod tests {
 
     #[test]
     fn args_link_vs_busca() {
-        let link = single_track_args("https://www.youtube.com/watch?v=abc", None);
+        let rt = ["node".to_string()];
+        let link = single_track_args("https://www.youtube.com/watch?v=abc", None, &rt);
         assert!(link.contains(&"--dump-single-json".to_string()));
         assert!(link.contains(&"--no-playlist".to_string()));
         assert_eq!(link.last().unwrap(), "https://www.youtube.com/watch?v=abc");
         assert!(!link.iter().any(|a| a == "--cookies"));
+        // Sem sleep em faixa única (economiza ~4 s).
+        assert!(!link.iter().any(|a| a == "--sleep-requests"));
 
-        let busca = single_track_args("never gonna give you up", Some("cookies.txt"));
+        let busca = single_track_args("never gonna give you up", Some("cookies.txt"), &rt);
         assert_eq!(busca.last().unwrap(), "ytsearch1:never gonna give you up");
         let ci = busca.iter().position(|a| a == "--cookies").unwrap();
         assert_eq!(busca[ci + 1], "cookies.txt");
+    }
+
+    #[test]
+    fn js_runtimes_order_and_fallback() {
+        // Sem DENO_PATH: só node (fallback seguro).
+        std::env::remove_var("DENO_PATH");
+        assert_eq!(js_runtimes(), vec!["node".to_string()]);
+        assert!(!deno_available());
+        // DENO_PATH inexistente: ignorado, node assume.
+        std::env::set_var("DENO_PATH", "/nao/existe/deno");
+        assert_eq!(js_runtimes(), vec!["node".to_string()]);
+        std::env::remove_var("DENO_PATH");
     }
 
     #[test]

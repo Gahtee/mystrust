@@ -19,6 +19,26 @@ cp .env.example .env        # myst1 (PREFIX=!)
 
 Nunca commite `.env*` com valores (só os `.example` vão ao git).
 
+Variáveis do yt-dlp (`.env`):
+
+- `DENO_PATH`: caminho absoluto do binário deno (ex.
+  `/home/gahtee/.deno/bin/deno`). O bot usa
+  `--js-runtimes deno:<DENO_PATH>` primeiro e `node` de reserva
+  (fallback automático do yt-dlp + aviso no log se o deno faltar).
+  Sem systemd/PATH confiável, o caminho absoluto é obrigatório.
+
+## Dependências externas (Pi, sem root)
+
+- `yt-dlp` + `ffmpeg` no PATH (já instalados no sistema).
+- **deno** (solver do desafio JS do YouTube, ~2x mais rápido que node
+  no challenge): instalação em espaço de usuário, sem sudo:
+
+```sh
+curl -fsSL https://deno.land/install.sh | DENO_INSTALL="$HOME/.deno" sh
+# confere: ~/.deno/bin/deno --version
+# no .env: DENO_PATH=$HOME/.deno/bin/deno  (caminho absoluto!)
+```
+
 ## Build no Pi (aarch64, sem root)
 
 Pré-requisitos do sistema (pedir ao dono para instalar com sudo):
