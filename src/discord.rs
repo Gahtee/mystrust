@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use serenity::async_trait;
+use serenity::builder::EditMessage;
 use serenity::client::Context;
 use serenity::model::channel::Message;
 use serenity::model::gateway::{GatewayIntents, Ready};
@@ -157,21 +158,45 @@ impl Handler {
                     let _ = msg.channel_id.say(&ctx.http, &user_message).await;
                     return true;
                 }
+                // Feedback imediato: a resolução leva ~11 s; sem isso o
+                // usuário acha que o bot ignorou o comando.
+                let searching = msg.channel_id.say(&ctx.http, "🔎 Buscando…").await.ok();
                 match engine
                     .play(guild_id, vc, msg.channel_id, args, msg.author.name.clone())
                     .await
                 {
                     Ok(PlayOutcome::Started) => {
-                        let _ = msg.channel_id.say(&ctx.http, "▶ Tocando agora.").await;
+                        let text = "▶ Tocando agora.";
+                        match searching {
+                            Some(mut m) => {
+                                let _ = m.edit(&ctx.http, EditMessage::new().content(text)).await;
+                            }
+                            None => {
+                                let _ = msg.channel_id.say(&ctx.http, text).await;
+                            }
+                        }
                     }
                     Ok(PlayOutcome::Queued { position }) => {
-                        let _ = msg
-                            .channel_id
-                            .say(&ctx.http, format!("➕ Na fila (posição {position})."))
-                            .await;
+                        let text = format!("➕ Na fila (posição {position}).");
+                        match searching {
+                            Some(mut m) => {
+                                let _ = m.edit(&ctx.http, EditMessage::new().content(&text)).await;
+                            }
+                            None => {
+                                let _ = msg.channel_id.say(&ctx.http, &text).await;
+                            }
+                        }
                     }
                     Err(e) => {
-                        let _ = msg.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
+                        let text = format!("❌ {e:#}");
+                        match searching {
+                            Some(mut m) => {
+                                let _ = m.edit(&ctx.http, EditMessage::new().content(&text)).await;
+                            }
+                            None => {
+                                let _ = msg.channel_id.say(&ctx.http, &text).await;
+                            }
+                        }
                     }
                 }
                 true

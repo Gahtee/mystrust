@@ -16,12 +16,21 @@ use songbird::events::{Event, EventContext, TrackEvent};
 use songbird::input::RawAdapter;
 use songbird::tracks::{Track, TrackHandle};
 use songbird::{EventHandler as SongbirdEventHandler, Songbird};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
+
+/// Semáforo de resolução: UM yt-dlp por vez por processo (o Pi satura com o
+/// challenge a 175% CPU; 2+ simultâneos degradam todos). `acquire` com o
+/// timeout do yt-dlp; a Fase 2 dará prioridade ao pedido do usuário.
+fn resolve_semaphore() -> &'static Semaphore {
+    use std::sync::OnceLock;
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(1))
+}
 
 use crate::audio::{AudioSource, ChildGuard, LiveGains};
 use crate::config::BotId;
-use crate::resolve::resolve_track;
+use crate::resolve::{resolve_track, YTDLP_TIMEOUT};
 use crate::state::{PlaybackState, Track as QueueTrack};
 
 /// Estado vivo de reprodução (fora da fila pura): processos + handle.
@@ -144,6 +153,11 @@ impl PlayerEngine {
         // metadado + URL de stream + http_headers. O ffmpeg SÓ abre URL
         // direta de mídia (googlevideo) — nunca watch URL nem `ytsearch1:`.
         let t_join = Instant::now();
+        // Semáforo: 1 yt-dlp por vez (com timeout de espera = timeout do resolve).
+        let _permit = tokio::time::timeout(YTDLP_TIMEOUT, resolve_semaphore().acquire())
+            .await
+            .context("fila de resolução cheia (timeout de espera)")?
+            .map_err(|e| anyhow::anyhow!("semáforo de resolução: {e}"))?;
         let (join_res, resolve_res) = tokio::join!(
             crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id),
             resolve_track(&cur.query, &cur.requested_by),
