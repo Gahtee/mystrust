@@ -1,16 +1,18 @@
-//! Roteador de prefixo e ciclo de vida dos clientes Discord — Fase 1.
+//! Roteador de prefixo e ciclo de vida dos clientes Discord.
 //!
 //! Cada instância tem UM prefixo (`!` no myst1, `.` no myst2); internamente
-//! ambos normalizam para a mesma lista de comandos. Comandos Fase 1:
-//! `ping`, `play`, `skip`, `stop`, `pause`, `resume`, `queue`, `np`.
+//! ambos normalizam para a mesma lista de comandos.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
 use serenity::async_trait;
-use serenity::builder::EditMessage;
+use serenity::builder::{
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditMessage,
+};
 use serenity::client::Context;
+use serenity::model::application::Interaction;
 use serenity::model::channel::Message;
 use serenity::model::gateway::{GatewayIntents, Ready};
 use serenity::model::id::{ChannelId, GuildId};
@@ -21,8 +23,12 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::config::{BotConfig, BotId};
+use crate::db::{Db, PlayLog};
+use crate::format::parse_seek_input;
 use crate::player::{PlayOutcome, PlayerEngine};
+use crate::resolve::normalize_search_query;
 use crate::state::PlaybackState;
+use crate::ui;
 use crate::voice::JoinError;
 
 /// Instante de boot, para o `[perf]` do `ping`.
@@ -39,17 +45,34 @@ impl TypeMapKey for EngineKey {
     type Value = Arc<PlayerEngine>;
 }
 
-/// Config da instância dentro do TypeMap (o handler precisa do prefixo).
-pub struct InstanceConfig(pub BotConfig);
+pub struct DbKey;
 
-impl TypeMapKey for InstanceConfig {
-    type Value = BotConfig;
+impl TypeMapKey for DbKey {
+    type Value = Db;
+}
+
+pub struct PlaybackStateKey;
+
+impl TypeMapKey for PlaybackStateKey {
+    type Value = PlaybackState;
+}
+
+pub fn engine_from_ctx(ctx: &Context) -> Option<Arc<PlayerEngine>> {
+    ctx.data
+        .try_read()
+        .ok()
+        .and_then(|d| d.get::<EngineKey>().cloned())
+}
+pub fn db_from_ctx(ctx: &Context) -> Option<Db> {
+    ctx.data
+        .try_read()
+        .ok()
+        .and_then(|d| d.get::<DbKey>().cloned())
 }
 
 struct Handler {
     bot: BotId,
     prefix: char,
-    state: PlaybackState,
 }
 
 impl Handler {
@@ -71,11 +94,20 @@ impl Handler {
     }
 
     fn engine(ctx: &Context) -> Arc<PlayerEngine> {
-        ctx.data
-            .try_read()
-            .ok()
-            .and_then(|d| d.get::<EngineKey>().cloned())
-            .expect("PlayerEngine criado no ready")
+        engine_from_ctx(ctx).expect("PlayerEngine criado no ready")
+    }
+
+    fn db(ctx: &Context) -> Option<Db> {
+        db_from_ctx(ctx)
+    }
+
+    fn log_play(ctx: &Context, log: PlayLog) {
+        let Some(db) = Self::db(ctx) else { return };
+        tokio::spawn(async move {
+            if let Err(e) = db.log_play(log).await {
+                warn!("falha ao gravar play_log: {e:#}");
+            }
+        });
     }
 
     /// Canal de voz do autor (via cache; `None` = fora de canal de voz).
@@ -129,7 +161,7 @@ impl Handler {
                 }
                 true
             }
-            "play" | "p" => {
+            "play" | "p" | "playnow" | "pn" | "playsc" => {
                 let Some(guild_id) = msg.guild_id else {
                     let _ = msg
                         .channel_id
@@ -138,10 +170,7 @@ impl Handler {
                     return true;
                 };
                 if args.is_empty() {
-                    let _ = msg
-                        .channel_id
-                        .say(&ctx.http, "❌ Diga o que tocar: `!play <link ou busca>`.")
-                        .await;
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Diga o que tocar.").await;
                     return true;
                 }
                 let Some(vc) = Self::author_voice(ctx, guild_id, msg.author.id) else {
@@ -151,29 +180,273 @@ impl Handler {
                         .await;
                     return true;
                 };
-                // Checagem de permissões/lotação ANTES do join.
                 if let Err(JoinError { user_message }) =
                     crate::voice::check_voice_channel(ctx, self.bot, guild_id, vc).await
                 {
                     let _ = msg.channel_id.say(&ctx.http, &user_message).await;
                     return true;
                 }
-                // Feedback imediato: a resolução leva ~11 s; sem isso o
-                // usuário acha que o bot ignorou o comando.
-                let searching = msg.channel_id.say(&ctx.http, "🔎 Buscando…").await.ok();
-                match engine
-                    .play(guild_id, vc, msg.channel_id, args, msg.author.name.clone())
-                    .await
-                {
+                let query = if name == "playsc" {
+                    normalize_search_query(&args, true)
+                } else {
+                    args.clone()
+                };
+                let mut searching = msg.channel_id.say(&ctx.http, "🔎 Buscando…").await.ok();
+                let front = matches!(name.as_str(), "playnow" | "pn");
+
+                if crate::spotify::is_spotify_url(&query) {
+                    match crate::spotify::resolve_spotify(&query, &msg.author.name).await {
+                        Ok(sp) => {
+                            let mut tracks = sp.tracks;
+                            let is_collection = crate::spotify::parse_spotify_ref(&query)
+                                .map(|r| {
+                                    matches!(
+                                        r.kind.as_str(),
+                                        "playlist" | "album" | "artist" | "show"
+                                    )
+                                })
+                                .unwrap_or(false);
+                            if sp.source == "embed" && is_collection && tracks.len() >= 100 {
+                                warn!("Spotify embed limitou ~100 faixas; configure SPOTIFY_CLIENT_ID/SECRET");
+                                let text = "⚠️ Sem SPOTIFY_CLIENT_ID/SECRET no .env: carreguei ~100 primeiras faixas do Spotify. Configure para puxar a playlist inteira.".to_string();
+                                match searching.take() {
+                                    Some(mut m) => {
+                                        let _ = m
+                                            .edit(&ctx.http, EditMessage::new().content(&text))
+                                            .await;
+                                    }
+                                    None => {
+                                        let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                    }
+                                }
+                            }
+                            if tracks.len() == 1 && sp.total.unwrap_or(1) == 1 {
+                                let t = tracks.remove(0);
+                                let q = if !t.query.is_empty() {
+                                    t.query
+                                } else {
+                                    t.title
+                                };
+                                let res = if front {
+                                    engine
+                                        .playnext(
+                                            guild_id,
+                                            vc,
+                                            msg.channel_id,
+                                            q.clone(),
+                                            msg.author.name.clone(),
+                                        )
+                                        .await
+                                } else {
+                                    engine
+                                        .play(
+                                            guild_id,
+                                            vc,
+                                            msg.channel_id,
+                                            q.clone(),
+                                            msg.author.name.clone(),
+                                        )
+                                        .await
+                                };
+                                match res {
+                                    Ok(PlayOutcome::Started) => {
+                                        if let Some(m) = searching.take() {
+                                            let _ = m.delete(&ctx.http).await;
+                                        }
+                                    }
+                                    Ok(PlayOutcome::Queued { position }) => {
+                                        let text = format!("➕ Na fila (posição {position}).");
+                                        match searching.take() {
+                                            Some(mut m) => {
+                                                let _ = m
+                                                    .edit(
+                                                        &ctx.http,
+                                                        EditMessage::new().content(&text),
+                                                    )
+                                                    .await;
+                                            }
+                                            None => {
+                                                let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let text = format!("❌ {e:#}");
+                                        match searching.take() {
+                                            Some(mut m) => {
+                                                let _ = m
+                                                    .edit(
+                                                        &ctx.http,
+                                                        EditMessage::new().content(&text),
+                                                    )
+                                                    .await;
+                                            }
+                                            None => {
+                                                let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                return true;
+                            }
+                            let add_res = if front {
+                                engine
+                                    .enqueue_tracks_next(guild_id, vc, msg.channel_id, tracks)
+                                    .await
+                            } else {
+                                engine
+                                    .enqueue_tracks(guild_id, vc, msg.channel_id, tracks)
+                                    .await
+                            };
+                            match add_res {
+                                Ok(n) => {
+                                    let text = format!(
+                                        "✅ **{}**: adicionadas {n} faixas do Spotify.",
+                                        sp.title
+                                    );
+                                    match searching.take() {
+                                        Some(mut m) => {
+                                            let _ = m
+                                                .edit(&ctx.http, EditMessage::new().content(&text))
+                                                .await;
+                                        }
+                                        None => {
+                                            let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let text = format!("❌ {e:#}");
+                                    match searching.take() {
+                                        Some(mut m) => {
+                                            let _ = m
+                                                .edit(&ctx.http, EditMessage::new().content(&text))
+                                                .await;
+                                        }
+                                        None => {
+                                            let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let text = format!("❌ {e:#}");
+                            match searching.take() {
+                                Some(mut m) => {
+                                    let _ =
+                                        m.edit(&ctx.http, EditMessage::new().content(&text)).await;
+                                }
+                                None => {
+                                    let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                if crate::format::is_youtube_collection_url(&query) {
+                    let limit = crate::format::YOUTUBE_PLAYLIST_FETCH_MAX;
+                    match crate::resolve::resolve_playlist(&query, limit, &msg.author.name).await {
+                        Ok(pl) => {
+                            let capped = pl.tracks.len() >= limit;
+                            let add_res = if front {
+                                engine
+                                    .enqueue_tracks_next(guild_id, vc, msg.channel_id, pl.tracks)
+                                    .await
+                            } else {
+                                engine
+                                    .enqueue_tracks(guild_id, vc, msg.channel_id, pl.tracks)
+                                    .await
+                            };
+                            match add_res {
+                                Ok(n) => {
+                                    let mut text =
+                                        format!("✅ **{}**: adicionadas {n} faixas.", pl.title);
+                                    if capped {
+                                        text.push_str(
+                                            " (limite de 100 para playlist/rádio do YouTube)",
+                                        );
+                                    }
+                                    match searching.take() {
+                                        Some(mut m) => {
+                                            let _ = m
+                                                .edit(&ctx.http, EditMessage::new().content(&text))
+                                                .await;
+                                        }
+                                        None => {
+                                            let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let text = format!("❌ {e:#}");
+                                    match searching.take() {
+                                        Some(mut m) => {
+                                            let _ = m
+                                                .edit(&ctx.http, EditMessage::new().content(&text))
+                                                .await;
+                                        }
+                                        None => {
+                                            let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let text = format!("❌ {e:#}");
+                            match searching.take() {
+                                Some(mut m) => {
+                                    let _ =
+                                        m.edit(&ctx.http, EditMessage::new().content(&text)).await;
+                                }
+                                None => {
+                                    let _ = msg.channel_id.say(&ctx.http, &text).await;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+
+                let res = if front {
+                    engine
+                        .playnext(
+                            guild_id,
+                            vc,
+                            msg.channel_id,
+                            query.clone(),
+                            msg.author.name.clone(),
+                        )
+                        .await
+                } else {
+                    engine
+                        .play(
+                            guild_id,
+                            vc,
+                            msg.channel_id,
+                            query.clone(),
+                            msg.author.name.clone(),
+                        )
+                        .await
+                };
+                match res {
                     Ok(PlayOutcome::Started) => {
-                        let text = "▶ Tocando agora.";
-                        match searching {
-                            Some(mut m) => {
-                                let _ = m.edit(&ctx.http, EditMessage::new().content(text)).await;
-                            }
-                            None => {
-                                let _ = msg.channel_id.say(&ctx.http, text).await;
-                            }
+                        Self::log_play(
+                            ctx,
+                            PlayLog {
+                                guild_id: guild_id.to_string(),
+                                requested_by: Some(msg.author.id.to_string()),
+                                query,
+                                resolved_title: None,
+                                status: "STARTED".into(),
+                                error_message: None,
+                            },
+                        );
+                        if let Some(m) = searching {
+                            let _ = m.delete(&ctx.http).await;
                         }
                     }
                     Ok(PlayOutcome::Queued { position }) => {
@@ -188,6 +461,17 @@ impl Handler {
                         }
                     }
                     Err(e) => {
+                        Self::log_play(
+                            ctx,
+                            PlayLog {
+                                guild_id: guild_id.to_string(),
+                                requested_by: Some(msg.author.id.to_string()),
+                                query,
+                                resolved_title: None,
+                                status: "FAILED".into(),
+                                error_message: Some(format!("{e:#}")),
+                            },
+                        );
                         let text = format!("❌ {e:#}");
                         match searching {
                             Some(mut m) => {
@@ -201,7 +485,7 @@ impl Handler {
                 }
                 true
             }
-            "skip" | "s" | "next" => {
+            "skip" | "s" | "next" | "fs" => {
                 let Some(guild_id) = msg.guild_id else {
                     return true;
                 };
@@ -217,23 +501,20 @@ impl Handler {
                         }
                     },
                 };
-                match engine.skip(guild_id, vc, msg.channel_id).await {
-                    Ok(true) => {
-                        let _ = msg.channel_id.say(&ctx.http, "⏭ Pulada.").await;
-                    }
-                    _ => {
-                        let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
-                    }
+                if let Ok(true) = engine.skip(guild_id, vc, msg.channel_id).await {
+                    let _ = msg.delete(&ctx.http).await;
+                } else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
                 }
                 true
             }
-            "stop" | "leave" | "sair" => {
+            "stop" | "leave" | "sair" | "dc" | "disconnect" => {
                 let Some(guild_id) = msg.guild_id else {
                     return true;
                 };
                 match engine.stop(guild_id).await {
                     Ok(_) => {
-                        let _ = msg.channel_id.say(&ctx.http, "⏹ Parado, fila limpa.").await;
+                        let _ = msg.delete(&ctx.http).await;
                     }
                     Err(e) => {
                         let _ = msg.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
@@ -246,17 +527,11 @@ impl Handler {
                     return true;
                 };
                 let ok = engine.pause(guild_id).await;
-                let _ = msg
-                    .channel_id
-                    .say(
-                        &ctx.http,
-                        if ok {
-                            "⏸ Pausado."
-                        } else {
-                            "❌ Nada tocando."
-                        },
-                    )
-                    .await;
+                if ok {
+                    let _ = msg.delete(&ctx.http).await;
+                } else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                }
                 true
             }
             "resume" => {
@@ -264,60 +539,546 @@ impl Handler {
                     return true;
                 };
                 let ok = engine.resume(guild_id).await;
-                let _ = msg
-                    .channel_id
-                    .say(
-                        &ctx.http,
-                        if ok {
-                            "▶ Continuando."
-                        } else {
-                            "❌ Nada pausado."
-                        },
-                    )
-                    .await;
+                if ok {
+                    let _ = msg.delete(&ctx.http).await;
+                } else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada pausado.").await;
+                }
                 true
             }
-            "queue" | "q" => {
+            "queue" | "q" | "fila" => {
                 let Some(guild_id) = msg.guild_id else {
                     return true;
                 };
                 let snap = engine.queue_snapshot(guild_id);
-                let text = if snap.is_empty() {
-                    "📭 Fila vazia.".to_string()
-                } else {
-                    let mut out = format!("📜 Fila ({}):\n", snap.len());
-                    for (i, t) in snap.iter().take(10).enumerate() {
-                        let title = if t.title.is_empty() {
-                            &t.query
-                        } else {
-                            &t.title
-                        };
-                        out.push_str(&format!("{}. {title}\n", i + 1));
-                    }
-                    if snap.len() > 10 {
-                        out.push_str(&format!("… e mais {}.\n", snap.len() - 10));
-                    }
-                    out
-                };
-                let _ = msg.channel_id.say(&ctx.http, text).await;
+                let (embed, rows) = crate::ui::queue_embed(&snap, 0);
+                let mut m = CreateMessage::new().embed(embed);
+                if !rows.is_empty() {
+                    m = m.components(rows);
+                }
+                let _ = msg.channel_id.send_message(&ctx.http, m).await;
                 true
             }
-            "np" | "now" | "tocando" => {
+            "np" | "now" | "tocando" | "nowplaying" => {
                 let Some(guild_id) = msg.guild_id else {
                     return true;
                 };
                 let snap = engine.queue_snapshot(guild_id);
                 let text = match snap.first() {
-                    Some(t) => {
-                        let title = if t.title.is_empty() {
+                    Some(t) => format!(
+                        "🎵 Tocando agora: {}",
+                        if t.title.is_empty() {
                             &t.query
                         } else {
                             &t.title
-                        };
-                        format!("🎵 Tocando agora: {title}")
-                    }
+                        }
+                    ),
                     None => "📭 Nada tocando.".to_string(),
                 };
+                let _ = msg.channel_id.say(&ctx.http, text).await;
+                true
+            }
+            "restart" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let vc = Self::author_voice(ctx, guild_id, msg.author.id)
+                    .or(Self::bot_voice_channel(ctx, guild_id).await);
+                let Some(vc) = vc else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                    return true;
+                };
+                let ok = engine
+                    .restart(guild_id, vc, msg.channel_id)
+                    .await
+                    .unwrap_or(false);
+                if ok {
+                    let _ = msg.delete(&ctx.http).await;
+                } else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                }
+                true
+            }
+            "seek" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let Some(secs) = parse_seek_input(&args) else {
+                    let _ = msg
+                        .channel_id
+                        .say(&ctx.http, "❌ Use: `seek 1:30` / `90` / `00:15`.")
+                        .await;
+                    return true;
+                };
+                let vc = Self::author_voice(ctx, guild_id, msg.author.id)
+                    .or(Self::bot_voice_channel(ctx, guild_id).await);
+                let Some(vc) = vc else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                    return true;
+                };
+                let ok = engine
+                    .seek(guild_id, vc, msg.channel_id, secs)
+                    .await
+                    .unwrap_or(false);
+                if ok {
+                    let _ = msg.delete(&ctx.http).await;
+                } else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                }
+                true
+            }
+            "remove" | "rm" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let pos = args.trim().parse::<usize>().unwrap_or(0);
+                let text = match engine.remove(guild_id, pos) {
+                    Some(t) => format!(
+                        "🗑 Removida: {}",
+                        if t.title.is_empty() { t.query } else { t.title }
+                    ),
+                    None => "❌ Posição inválida. Use `remove 1` para a próxima.".into(),
+                };
+                let _ = msg.channel_id.say(&ctx.http, text).await;
+                true
+            }
+            "move" | "mv" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let mut nums = args
+                    .split_whitespace()
+                    .filter_map(|n| n.parse::<usize>().ok());
+                let (from, to) = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
+                let text = match engine.move_queue(guild_id, from, to) {
+                    Some(t) => format!("↕ Movida: {t} ({from}→{to})"),
+                    None => "❌ Use: `move <de> <para>` (posições da fila, começando em 1).".into(),
+                };
+                let _ = msg.channel_id.say(&ctx.http, text).await;
+                true
+            }
+            "shuffle" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let ok = engine.shuffle(guild_id);
+                if ok {
+                    let _ = msg.delete(&ctx.http).await;
+                } else {
+                    let _ = msg
+                        .channel_id
+                        .say(&ctx.http, "❌ Não há o que embaralhar.")
+                        .await;
+                }
+                true
+            }
+            "loop" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let _ = engine.toggle_loop(guild_id);
+                let _ = msg.delete(&ctx.http).await;
+                true
+            }
+            "autoplay" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let _ = engine.toggle_autoplay(guild_id);
+                let _ = msg.delete(&ctx.http).await;
+                true
+            }
+            "playlist" | "pl" => {
+                let Some(db) = Self::db(ctx) else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ DB indisponível.").await;
+                    return true;
+                };
+                let mut parts = args.split_whitespace();
+                let sub = parts.next().unwrap_or("");
+                let rest: Vec<&str> = parts.collect();
+                let user = msg.author.id.to_string();
+                let text = match sub {
+                    "criar" => {
+                        let nome = rest.join(" ");
+                        if nome.is_empty() {
+                            "❌ Use: playlist criar <nome>".into()
+                        } else {
+                            match db.playlist_create(&user, &nome).await {
+                                Ok("criado") => format!("✅ Playlist **{nome}** criada."),
+                                Ok("existe") => format!("⚠️ Playlist **{nome}** já existe."),
+                                _ => "❌ Erro.".into(),
+                            }
+                        }
+                    }
+                    "excluir" | "deletar" => {
+                        let nome = rest.join(" ");
+                        match db.playlist_delete(&user, &nome).await {
+                            Ok(true) => format!("🗑 Playlist **{nome}** excluída."),
+                            _ => "❌ Playlist não encontrada.".into(),
+                        }
+                    }
+                    "renomear" => {
+                        let old = rest.first().copied().unwrap_or("");
+                        let new = rest.iter().skip(1).copied().collect::<Vec<_>>().join(" ");
+                        if old.is_empty() || new.is_empty() {
+                            "❌ Use: playlist renomear <nome> <novo>".into()
+                        } else {
+                            match db.playlist_rename(&user, old, &new).await {
+                                Ok("sucesso") => format!("✅ Renomeada para **{new}**."),
+                                Ok("nao_encontrada") => "❌ Playlist não encontrada.".into(),
+                                Ok("duplicado") => "❌ Nome já existe.".into(),
+                                _ => "❌ Erro.".into(),
+                            }
+                        }
+                    }
+                    "add" | "adicionar" => {
+                        let nome = rest.first().copied().unwrap_or("");
+                        let musica = rest.iter().skip(1).copied().collect::<Vec<_>>().join(" ");
+                        if nome.is_empty() || musica.is_empty() {
+                            "❌ Use: playlist add <nome> <musica/link>".into()
+                        } else if crate::spotify::is_spotify_url(&musica) {
+                            match crate::spotify::resolve_spotify(&musica, &msg.author.name).await {
+                                Ok(sp) => {
+                                    let mut added = 0usize;
+                                    let mut dup = 0usize;
+                                    for t in sp.tracks {
+                                        let row = crate::db::PlaylistTrackRow {
+                                            position: 0,
+                                            title: t.title.clone(),
+                                            url: t.url.clone(),
+                                            thumbnail: t.thumbnail.clone(),
+                                            uploader: Some(t.uploader.clone()),
+                                            duration: t.duration,
+                                        };
+                                        match db.playlist_add_track(&user, nome, row).await {
+                                            Ok("adicionado") => added += 1,
+                                            Ok("ja_existe") => dup += 1,
+                                            Ok("playlist_nao_encontrada") => {
+                                                return {
+                                                    let _ = msg
+                                                        .channel_id
+                                                        .say(
+                                                            &ctx.http,
+                                                            "❌ Playlist não encontrada.",
+                                                        )
+                                                        .await;
+                                                    true
+                                                };
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let mut out = format!("✅ {added} faixa(s) do Spotify adicionada(s) em **{nome}**.");
+                                    if dup > 0 {
+                                        out.push_str(&format!(" ({dup} já existia)"));
+                                    }
+                                    let is_collection = crate::spotify::parse_spotify_ref(&musica)
+                                        .map(|r| {
+                                            matches!(
+                                                r.kind.as_str(),
+                                                "playlist" | "album" | "artist" | "show"
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                    if sp.source == "embed" && is_collection && added + dup >= 100 {
+                                        out.push_str("\n⚠️ Sem SPOTIFY_CLIENT_ID/SECRET: só ~100 primeiras faixas.");
+                                    }
+                                    out
+                                }
+                                Err(e) => format!("❌ {e:#}"),
+                            }
+                        } else {
+                            match crate::resolve::resolve_track(&musica, &msg.author.name).await {
+                                Ok(r) => {
+                                    let t = r.track;
+                                    let row = crate::db::PlaylistTrackRow {
+                                        position: 0,
+                                        title: t.title.clone(),
+                                        url: t.url,
+                                        thumbnail: t.thumbnail,
+                                        uploader: Some(t.uploader),
+                                        duration: t.duration,
+                                    };
+                                    match db.playlist_add_track(&user, nome, row).await {
+                                        Ok("adicionado") => {
+                                            format!("✅ **{}** adicionada em **{nome}**.", t.title)
+                                        }
+                                        Ok("ja_existe") => "⚠️ Faixa já existe na playlist.".into(),
+                                        Ok("playlist_nao_encontrada") => {
+                                            "❌ Playlist não encontrada.".into()
+                                        }
+                                        _ => "❌ Erro.".into(),
+                                    }
+                                }
+                                Err(e) => format!("❌ {e:#}"),
+                            }
+                        }
+                    }
+                    "remover" | "remove" => {
+                        let nome = rest.first().copied().unwrap_or("");
+                        let pos = rest.get(1).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
+                        match db.playlist_remove_track(&user, nome, pos).await {
+                            Ok(Some(t)) if t == "__POSICAO_INVALIDA__" => {
+                                "❌ Posição inválida.".into()
+                            }
+                            Ok(Some(t)) => format!("🗑 Removida: {t}"),
+                            Ok(None) => "❌ Playlist não encontrada.".into(),
+                            Err(e) => format!("❌ {e:#}"),
+                        }
+                    }
+                    "mover" | "move" => {
+                        let nome = rest.first().copied().unwrap_or("");
+                        let de = rest.get(1).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
+                        let para = rest.get(2).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
+                        match db.playlist_move_track(&user, nome, de, para).await {
+                            Ok("sucesso") => format!("↕ Movida ({de}→{para}) em **{nome}**."),
+                            Ok("playlist_nao_encontrada") => "❌ Playlist não encontrada.".into(),
+                            Ok(_) => "❌ Posições inválidas.".into(),
+                            Err(e) => format!("❌ {e:#}"),
+                        }
+                    }
+                    "listar" | "list" => {
+                        let nome = rest.join(" ");
+                        match db.playlist_get_tracks(&user, &nome).await {
+                            Ok(None) => {
+                                let _ = msg
+                                    .channel_id
+                                    .say(&ctx.http, "❌ Playlist não encontrada.")
+                                    .await;
+                                return true;
+                            }
+                            Ok(Some(rows)) => {
+                                let (embed, rows_c) =
+                                    crate::ui::playlist_tracks_embed(&nome, &rows, 0);
+                                let mut m = CreateMessage::new().embed(embed);
+                                if !rows_c.is_empty() {
+                                    m = m.components(rows_c);
+                                }
+                                if let Ok(sent) = msg.channel_id.send_message(&ctx.http, m).await {
+                                    crate::ui::remember_plist_view(sent.id, user.clone(), nome);
+                                }
+                                return true;
+                            }
+                            Err(e) => {
+                                let _ = msg.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
+                                return true;
+                            }
+                        }
+                    }
+                    "tocar" | "play" => {
+                        let nome = rest.join(" ");
+                        let Some(guild_id) = msg.guild_id else {
+                            return true;
+                        };
+                        let Some(vc) = Self::author_voice(ctx, guild_id, msg.author.id) else {
+                            let _ = msg
+                                .channel_id
+                                .say(&ctx.http, "❌ Entre num canal de voz primeiro.")
+                                .await;
+                            return true;
+                        };
+                        match db.playlist_get_tracks(&user, &nome).await {
+                            Ok(Some(rows)) if !rows.is_empty() => {
+                                let tracks: Vec<_> = rows
+                                    .into_iter()
+                                    .map(|r| {
+                                        let mut t = crate::state::Track {
+                                            title: r.title,
+                                            url: r.url.clone(),
+                                            thumbnail: r.thumbnail,
+                                            uploader: r
+                                                .uploader
+                                                .unwrap_or_else(|| "Desconhecido".into()),
+                                            duration: r.duration,
+                                            is_opus: None,
+                                            requested_by: msg.author.name.clone(),
+                                            query: r.url,
+                                        };
+                                        if t.query.is_empty() {
+                                            t.query = t.title.clone();
+                                        }
+                                        t
+                                    })
+                                    .collect();
+                                match engine
+                                    .enqueue_tracks(guild_id, vc, msg.channel_id, tracks)
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        let _ = msg.delete(&ctx.http).await;
+                                        return true;
+                                    }
+                                    Err(e) => format!("❌ {e:#}"),
+                                }
+                            }
+                            Ok(Some(_)) => "❌ Playlist vazia.".into(),
+                            Ok(None) => "❌ Playlist não encontrada.".into(),
+                            Err(e) => format!("❌ {e:#}"),
+                        }
+                    }
+                    _ => {
+                        "Uso: playlist criar|excluir|renomear|add|remover|mover|listar|tocar".into()
+                    }
+                };
+                let _ = msg.channel_id.say(&ctx.http, text).await;
+                true
+            }
+            "playlists" => {
+                let Some(db) = Self::db(ctx) else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ DB indisponível.").await;
+                    return true;
+                };
+                let sub = args.split_whitespace().next().unwrap_or("minhas");
+                let text = match sub {
+                    "servidor" | "server" => match db.playlists_list_server().await {
+                        Ok(rows) if rows.is_empty() => "📭 Nenhuma playlist no servidor.".into(),
+                        Ok(rows) => {
+                            let mut out = String::from("📜 Playlists do servidor:\n");
+                            for (uid, pls) in rows {
+                                out.push_str(&format!("<@{uid}>:\n"));
+                                for p in pls {
+                                    out.push_str(&format!("  - {} ({})\n", p.name, p.total_tracks));
+                                }
+                            }
+                            out
+                        }
+                        Err(e) => format!("❌ {e:#}"),
+                    },
+                    _ => match db.playlists_list(&msg.author.id.to_string()).await {
+                        Ok(rows) if rows.is_empty() => "📭 Você não tem playlists.".into(),
+                        Ok(rows) => {
+                            let mut out = String::from("📜 Suas playlists:\n");
+                            for p in rows {
+                                out.push_str(&format!(
+                                    "- **{}** ({} faixas)\n",
+                                    p.name, p.total_tracks
+                                ));
+                            }
+                            out
+                        }
+                        Err(e) => format!("❌ {e:#}"),
+                    },
+                };
+                let _ = msg.channel_id.say(&ctx.http, text).await;
+                true
+            }
+            "history" | "historico" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let Some(db) = Self::db(ctx) else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ DB indisponível.").await;
+                    return true;
+                };
+                let page = args.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
+                match db.history(&guild_id.to_string(), 200).await {
+                    Ok(rows) if rows.is_empty() => {
+                        let _ = msg.channel_id.say(&ctx.http, "📭 Sem histórico.").await;
+                    }
+                    Ok(rows) => {
+                        let (embed, rows_c) = crate::ui::history_embed(&rows, page);
+                        let mut m = CreateMessage::new().embed(embed);
+                        if !rows_c.is_empty() {
+                            m = m.components(rows_c);
+                        }
+                        let _ = msg.channel_id.send_message(&ctx.http, m).await;
+                    }
+                    Err(e) => {
+                        let _ = msg.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
+                    }
+                }
+                true
+            }
+            "bass" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let dbv = args.trim().replace(',', ".").parse::<f32>().unwrap_or(6.0);
+                let v = engine.set_bass(guild_id, dbv).await;
+                let e = ui::status_embed("🎚️ Bass", &format!("{v:.1} dB"));
+                let _ = msg
+                    .channel_id
+                    .send_message(&ctx.http, serenity::builder::CreateMessage::new().embed(e))
+                    .await;
+                true
+            }
+            "nightcore" | "nc" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let vc = Self::author_voice(ctx, guild_id, msg.author.id)
+                    .or(Self::bot_voice_channel(ctx, guild_id).await);
+                let Some(vc) = vc else {
+                    let _ = msg.channel_id.say(&ctx.http, "❌ Nada tocando.").await;
+                    return true;
+                };
+                let rate = args.trim().replace(',', ".").parse::<f32>().unwrap_or(1.25);
+                match engine
+                    .set_nightcore(guild_id, vc, msg.channel_id, rate)
+                    .await
+                {
+                    Ok(v) => {
+                        let e = ui::status_embed("⚡ Nightcore", &format!("{v:.2}x"));
+                        let _ = msg
+                            .channel_id
+                            .send_message(
+                                &ctx.http,
+                                serenity::builder::CreateMessage::new().embed(e),
+                            )
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = msg.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
+                    }
+                }
+                true
+            }
+            "goto" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let page = args.trim().parse::<usize>().unwrap_or(1).saturating_sub(1);
+                let snap = engine.queue_snapshot(guild_id);
+                let (embed, rows) = crate::ui::queue_embed(&snap, page);
+                let mut m = CreateMessage::new().embed(embed);
+                if !rows.is_empty() {
+                    m = m.components(rows);
+                }
+                let _ = msg.channel_id.send_message(&ctx.http, m).await;
+                true
+            }
+            "clear" | "clearqueue" => {
+                let Some(guild_id) = msg.guild_id else {
+                    return true;
+                };
+                let n = engine.clear_queue(guild_id);
+                let text = if n == 0 {
+                    "📭 A fila já está vazia.".to_string()
+                } else {
+                    format!("🧹 Fila limpa ({n} faixa(s) removida(s)).")
+                };
+                let _ = msg.channel_id.say(&ctx.http, text).await;
+                true
+            }
+            "back" | "previous" | "prev" => {
+                let _ = msg
+                    .channel_id
+                    .say(
+                        &ctx.http,
+                        "⚠️ `back` ainda não está disponível nesta versão.",
+                    )
+                    .await;
+                true
+            }
+            "volume" | "vol" => {
+                let _ = msg.channel_id.say(&ctx.http, "⚠️ Use `bass <dB>` para ajuste de graves (volume global ainda não disponível).").await;
+                true
+            }
+            "help" | "ajuda" => {
+                let p = self.prefix;
+                let text = format!(
+                    "Comandos: {p}play {p}playsc {p}playnow {p}skip {p}stop {p}pause {p}resume {p}seek {p}restart {p}queue {p}np {p}remove {p}move {p}shuffle {p}clear {p}loop {p}autoplay {p}bass {p}nightcore {p}goto {p}playlist {p}playlists {p}history {p}help {p}ping\nAliases: {p}p {p}pn {p}s {p}fs {p}dc {p}q {p}fila {p}np {p}pl"
+                );
                 let _ = msg.channel_id.say(&ctx.http, text).await;
                 true
             }
@@ -373,8 +1134,13 @@ impl EventHandler for Handler {
         // gateway neste ponto (`initialise_client_data` já rodou) — o engine
         // usa ESSA instância, nunca uma `Songbird::serenity()` órfã.
         if let Some(songbird) = songbird::get(&ctx).await {
-            let engine =
-                PlayerEngine::new(self.bot, songbird, ctx.http.clone(), self.state.clone());
+            let playback = {
+                let data = ctx.data.read().await;
+                data.get::<PlaybackStateKey>()
+                    .cloned()
+                    .expect("PlaybackState no TypeMap")
+            };
+            let engine = PlayerEngine::new(self.bot, songbird, ctx.http.clone(), playback);
             let mut data = ctx.data.write().await;
             data.insert::<EngineKey>(engine);
         } else {
@@ -395,6 +1161,360 @@ impl EventHandler for Handler {
     async fn voice_state_update(&self, ctx: Context, old: Option<VoiceState>, new: VoiceState) {
         Self::maybe_autoleave(&ctx, &old, &new).await;
     }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        match interaction {
+            Interaction::Component(comp) => self.handle_component(&ctx, comp).await,
+            Interaction::Command(cmd) => {
+                if let Err(e) = crate::slash::handle(&ctx, &cmd).await {
+                    tracing::warn!("slash erro: {e:#}");
+                    let _ = cmd
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content(format!("❌ {e:#}"))
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Handler {
+    async fn handle_component(
+        &self,
+        ctx: &Context,
+        comp: serenity::model::application::ComponentInteraction,
+    ) {
+        let Some(guild_id) = comp.guild_id else {
+            return;
+        };
+        let custom_id = comp.data.custom_id.clone();
+        // Trava: mesmo canal de voz do bot (ou sem bot tocando = ok para fila).
+        let bot_vc = Self::bot_voice_channel(ctx, guild_id).await;
+        let author_vc = Self::author_voice(ctx, guild_id, comp.user.id);
+        if bot_vc.is_some() && author_vc != bot_vc {
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(
+                                "❌ Entre no mesmo canal de voz que eu para usar os controles.",
+                            )
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        }
+        let engine = Self::engine(ctx);
+        match custom_id.as_str() {
+            "btn_skip" => {
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                    .await;
+                let vc = author_vc.or(bot_vc);
+                if let Some(vc) = vc {
+                    let _ = engine.skip(guild_id, vc, comp.channel_id).await;
+                }
+            }
+            "btn_stop" => {
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                    .await;
+                let _ = engine.stop(guild_id).await;
+            }
+            "btn_restart" => {
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                    .await;
+                let vc = author_vc.or(bot_vc);
+                if let Some(vc) = vc {
+                    let _ = engine.restart(guild_id, vc, comp.channel_id).await;
+                }
+            }
+            "btn_pauseresume" => {
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                    .await;
+                if !engine.queue_snapshot(guild_id).is_empty() {
+                    let was_paused = engine.is_paused(guild_id).await;
+                    if was_paused {
+                        let _ = engine.resume(guild_id).await;
+                    } else {
+                        let _ = engine.pause(guild_id).await;
+                    }
+                }
+            }
+            "btn_shuffle" => {
+                let ok = engine.shuffle(guild_id);
+                let msg = if ok {
+                    "🔀 Fila embaralhada."
+                } else {
+                    "❌ Poucas músicas para embaralhar."
+                };
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(msg)
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                engine.update_panel_for_guild(guild_id).await;
+            }
+            "btn_autoplay" => {
+                let on = engine.toggle_autoplay(guild_id);
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(if on {
+                                    "📻 Autoplay ligado."
+                                } else {
+                                    "📻 Autoplay desligado."
+                                })
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                engine.update_panel_for_guild(guild_id).await;
+            }
+
+            "btn_queue" => {
+                let snap = engine.queue_snapshot(guild_id);
+                let (embed, rows) = crate::ui::queue_embed(&snap, 0);
+                let mut msg = CreateInteractionResponseMessage::new()
+                    .embed(embed)
+                    .ephemeral(true);
+                if !rows.is_empty() {
+                    msg = msg.components(rows);
+                }
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                    .await;
+            }
+            id if id.starts_with("queue_prev_") || id.starts_with("queue_next_") => {
+                let parts: Vec<&str> = id.split('_').collect();
+                let page: usize = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+                let page = if id.starts_with("queue_next_") {
+                    page.saturating_add(1)
+                } else {
+                    page.saturating_sub(1)
+                };
+                let snap = engine.queue_snapshot(guild_id);
+                let (embed, rows) = crate::ui::queue_embed(&snap, page);
+                let mut msg = CreateInteractionResponseMessage::new().embed(embed);
+                if !rows.is_empty() {
+                    msg = msg.components(rows);
+                }
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(msg))
+                    .await;
+            }
+            id if id.starts_with("queue_goto_") => {
+                let parts: Vec<&str> = id.split('_').collect();
+                let total: usize = parts
+                    .get(4)
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let modal = serenity::utils::CreateQuickModal::new("Ir para página").field(
+                    serenity::builder::CreateInputText::new(
+                        serenity::model::application::InputTextStyle::Short,
+                        format!("Página (1-{total})"),
+                        "page",
+                    )
+                    .placeholder("1")
+                    .required(true),
+                );
+                if let Ok(Some(resp)) = comp.quick_modal(ctx, modal).await {
+                    let page = resp
+                        .inputs
+                        .first()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let page = page.saturating_sub(1).min(total.saturating_sub(1));
+                    let snap = engine.queue_snapshot(guild_id);
+                    let (embed, rows) = crate::ui::queue_embed(&snap, page);
+                    let mut msg = CreateInteractionResponseMessage::new().embed(embed);
+                    if !rows.is_empty() {
+                        msg = msg.components(rows);
+                    }
+                    let _ = resp
+                        .interaction
+                        .create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(msg))
+                        .await;
+                }
+            }
+            id if id.starts_with("plist_prev_") || id.starts_with("plist_next_") => {
+                let Some(db) = Self::db(ctx) else {
+                    let _ = comp
+                        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                        .await;
+                    return;
+                };
+                let parts: Vec<&str> = id.split('_').collect();
+                let page: usize = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+                let page = if id.starts_with("plist_next_") {
+                    page.saturating_add(1)
+                } else {
+                    page.saturating_sub(1)
+                };
+                if let Some((uid, name)) = crate::ui::get_plist_view(comp.message.id) {
+                    if let Ok(Some(rows)) = db.playlist_get_tracks(&uid, &name).await {
+                        let (embed, rows_c) = crate::ui::playlist_tracks_embed(&name, &rows, page);
+                        let mut msg = CreateInteractionResponseMessage::new().embed(embed);
+                        if !rows_c.is_empty() {
+                            msg = msg.components(rows_c);
+                        }
+                        let _ = comp
+                            .create_response(
+                                &ctx.http,
+                                CreateInteractionResponse::UpdateMessage(msg),
+                            )
+                            .await;
+                        return;
+                    }
+                }
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                    .await;
+            }
+            id if id.starts_with("plist_goto_") => {
+                let parts: Vec<&str> = id.split('_').collect();
+                let total: usize = parts
+                    .get(4)
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let Some(db) = Self::db(ctx) else {
+                    return;
+                };
+                let modal = serenity::utils::CreateQuickModal::new("Ir para página").field(
+                    serenity::builder::CreateInputText::new(
+                        serenity::model::application::InputTextStyle::Short,
+                        format!("Página (1-{total})"),
+                        "page",
+                    )
+                    .placeholder("1")
+                    .required(true),
+                );
+                if let Ok(Some(resp)) = comp.quick_modal(ctx, modal).await {
+                    let page = resp
+                        .inputs
+                        .first()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let page = page.saturating_sub(1).min(total.saturating_sub(1));
+                    if let Some((uid, name)) = crate::ui::get_plist_view(comp.message.id) {
+                        if let Ok(Some(rows)) = db.playlist_get_tracks(&uid, &name).await {
+                            let (embed, rows_c) =
+                                crate::ui::playlist_tracks_embed(&name, &rows, page);
+                            let mut msg = CreateInteractionResponseMessage::new().embed(embed);
+                            if !rows_c.is_empty() {
+                                msg = msg.components(rows_c);
+                            }
+                            let _ = resp
+                                .interaction
+                                .create_response(
+                                    &ctx.http,
+                                    CreateInteractionResponse::UpdateMessage(msg),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            id if id.starts_with("hist_prev_") || id.starts_with("hist_next_") => {
+                let Some(db) = Self::db(ctx) else {
+                    let _ = comp
+                        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                        .await;
+                    return;
+                };
+                let parts: Vec<&str> = id.split('_').collect();
+                let page: usize = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+                let page = if id.starts_with("hist_next_") {
+                    page.saturating_add(1)
+                } else {
+                    page.saturating_sub(1)
+                };
+                let gid = guild_id.to_string();
+                if let Ok(rows) = db.history(&gid, 200).await {
+                    let (embed, rows_c) = crate::ui::history_embed(&rows, page);
+                    let mut msg = CreateInteractionResponseMessage::new().embed(embed);
+                    if !rows_c.is_empty() {
+                        msg = msg.components(rows_c);
+                    }
+                    let _ = comp
+                        .create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(msg))
+                        .await;
+                } else {
+                    let _ = comp
+                        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                        .await;
+                }
+            }
+            id if id.starts_with("hist_goto_") => {
+                let parts: Vec<&str> = id.split('_').collect();
+                let total: usize = parts
+                    .get(4)
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let Some(db) = Self::db(ctx) else {
+                    return;
+                };
+                let modal = serenity::utils::CreateQuickModal::new("Ir para página").field(
+                    serenity::builder::CreateInputText::new(
+                        serenity::model::application::InputTextStyle::Short,
+                        format!("Página (1-{total})"),
+                        "page",
+                    )
+                    .placeholder("1")
+                    .required(true),
+                );
+                if let Ok(Some(resp)) = comp.quick_modal(ctx, modal).await {
+                    let page = resp
+                        .inputs
+                        .first()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let page = page.saturating_sub(1).min(total.saturating_sub(1));
+                    let gid = guild_id.to_string();
+                    if let Ok(rows) = db.history(&gid, 200).await {
+                        let (embed, rows_c) = crate::ui::history_embed(&rows, page);
+                        let mut msg = CreateInteractionResponseMessage::new().embed(embed);
+                        if !rows_c.is_empty() {
+                            msg = msg.components(rows_c);
+                        }
+                        let _ = resp
+                            .interaction
+                            .create_response(
+                                &ctx.http,
+                                CreateInteractionResponse::UpdateMessage(msg),
+                            )
+                            .await;
+                    }
+                }
+            }
+            _ => {
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+                    .await;
+            }
+        }
+    }
 }
 
 /// Sobe UM cliente Discord para a instância dada. Instala shutdown limpo
@@ -402,7 +1522,7 @@ impl EventHandler for Handler {
 ///
 /// # Errors
 /// Retorna erro se o cliente não puder ser criado ou cair na conexão inicial.
-pub async fn run_client(cfg: BotConfig, state: PlaybackState) -> Result<()> {
+pub async fn run_client(cfg: BotConfig, state: PlaybackState, db: Db) -> Result<()> {
     let started_at = Instant::now();
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
@@ -411,13 +1531,13 @@ pub async fn run_client(cfg: BotConfig, state: PlaybackState) -> Result<()> {
     let handler = Handler {
         bot: cfg.bot,
         prefix: cfg.prefix,
-        state,
     };
     let client = serenity::Client::builder(&cfg.token, intents)
         .event_handler(handler)
         .register_songbird()
         .type_map_insert::<BootInstant>(started_at)
-        .type_map_insert::<InstanceConfig>(cfg.clone())
+        .type_map_insert::<PlaybackStateKey>(state)
+        .type_map_insert::<DbKey>(db)
         .await?;
     info!(bot = cfg.bot.name(), prefix = %cfg.prefix, "conectando…");
 
@@ -493,6 +1613,19 @@ mod tests {
             Handler::command_name("playnext x").to_ascii_lowercase(),
             "playnext"
         );
+    }
+
+    #[test]
+    fn parses_command_args() {
+        let body = "seek 1:30 extra";
+        assert_eq!(Handler::command_name(body), "seek");
+        let args = body
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(args, "1:30 extra");
+        assert_eq!(parse_seek_input("1:30"), Some(90));
     }
 
     #[test]

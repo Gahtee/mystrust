@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use serenity::builder::EditMessage;
 use serenity::http::Http;
-use serenity::model::id::{ChannelId, GuildId};
+use serenity::model::id::{ChannelId, GuildId, MessageId};
 use songbird::events::{Event, EventContext, TrackEvent};
 use songbird::input::RawAdapter;
 use songbird::tracks::{Track, TrackHandle};
@@ -28,10 +29,23 @@ fn resolve_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(1))
 }
 
+use crate::audio::source::AudioFx;
 use crate::audio::{AudioSource, ChildGuard, LiveGains};
 use crate::config::BotId;
-use crate::resolve::{resolve_track, YTDLP_TIMEOUT};
+use crate::resolve::{resolve_track, ResolvedTrack};
 use crate::state::{PlaybackState, Track as QueueTrack};
+
+// URLs diretas YouTube/googlevideo: medido ~21600s (6h) de TTL via param `expire`.
+// Prefetch conservador: 10min antes do fim (ou logo no início para faixas curtas).
+const PREFETCH_URL_TTL_SECS: u64 = 21_600;
+const PREFETCH_TRIGGER_SECS: u64 = 600;
+
+#[derive(Clone)]
+struct Prefetched {
+    query: String,
+    resolved: ResolvedTrack,
+    at: Instant,
+}
 
 /// Estado vivo de reprodução (fora da fila pura): processos + handle.
 struct LivePlayback {
@@ -40,12 +54,17 @@ struct LivePlayback {
     #[allow(dead_code)]
     gains: Arc<LiveGains>,
     generation: u64,
-    /// Quando a faixa começou (para detectar End precoce = erro).
     started_at: Instant,
-    /// Título resolvido (para a mensagem de erro).
+    started_wall: Instant,
+    paused_accum: std::time::Duration,
+    paused_at: Option<Instant>,
     track_title: String,
-    /// Duração esperada em segundos (None = desconhecida/live).
     expected_duration: Option<f64>,
+    panel_channel: ChannelId,
+    panel_message: Option<MessageId>,
+    seek_offset: u64,
+    #[allow(dead_code)]
+    fx: AudioFx,
 }
 
 /// Faixa que terminou em menos que isso sem ter produzido áudio = erro,
@@ -70,12 +89,18 @@ pub fn is_premature_end(elapsed_secs: f64, expected_duration: Option<f64>) -> bo
     }
 }
 
+struct AutoplayFill {
+    gen: u64,
+    done: Arc<tokio::sync::Notify>,
+}
+
 /// Motor: um por processo (partilhado entre guilds do MESMO bot).
 pub struct PlayerEngine {
     bot: BotId,
     songbird: Arc<Songbird>,
     http: Arc<Http>,
     state: PlaybackState,
+    autoplay_fill: Mutex<HashMap<u64, AutoplayFill>>,
 }
 
 impl PlayerEngine {
@@ -91,13 +116,26 @@ impl PlayerEngine {
             songbird,
             http,
             state,
+            autoplay_fill: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[must_use]
+    pub fn bot_id(&self) -> BotId {
+        self.bot
     }
 
     fn live_guard() -> Arc<Mutex<HashMap<u64, LivePlayback>>> {
         use std::sync::OnceLock;
         static LIVE: OnceLock<Arc<Mutex<HashMap<u64, LivePlayback>>>> = OnceLock::new();
         LIVE.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+            .clone()
+    }
+
+    fn prefetch_guard() -> Arc<Mutex<HashMap<u64, Prefetched>>> {
+        use std::sync::OnceLock;
+        static PF: OnceLock<Arc<Mutex<HashMap<u64, Prefetched>>>> = OnceLock::new();
+        PF.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
             .clone()
     }
 
@@ -112,23 +150,81 @@ impl PlayerEngine {
         query: String,
         requested_by: String,
     ) -> Result<PlayOutcome> {
+        self.play_inner(
+            guild_id,
+            channel_id,
+            text_channel,
+            query,
+            requested_by,
+            false,
+        )
+        .await
+    }
+
+    pub async fn playnext(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        query: String,
+        requested_by: String,
+    ) -> Result<PlayOutcome> {
+        self.play_inner(
+            guild_id,
+            channel_id,
+            text_channel,
+            query,
+            requested_by,
+            true,
+        )
+        .await
+    }
+
+    async fn play_inner(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        query: String,
+        requested_by: String,
+        front: bool,
+    ) -> Result<PlayOutcome> {
         let t_cmd = Instant::now();
         let was_empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
         let track = QueueTrack::pending(&query, &requested_by);
-        let pos = self
-            .state
-            .push(self.bot, guild_id.get(), track)
-            .context("fila cheia (500)")?;
+        let pos = if front && !was_empty {
+            self.state
+                .insert_after_current(self.bot, guild_id.get(), track)
+                .context("fila cheia (500)")?
+        } else {
+            self.state
+                .push(self.bot, guild_id.get(), track)
+                .context("fila cheia (500)")?
+        };
         info!(
             bot = self.bot.name(),
-            "[perf] comando recebido: play query={query:?} pos={pos}"
+            "[perf] comando recebido: play query={query:?} pos={pos} front={front}"
         );
 
         if !was_empty {
+            if pos == 2 {
+                self.maybe_prefetch_next(
+                    guild_id.get(),
+                    self.state.generation(self.bot, guild_id.get()),
+                );
+            }
             return Ok(PlayOutcome::Queued { position: pos });
         }
-        self.start_current(guild_id, channel_id, text_channel, t_cmd)
-            .await?;
+        if let Err(e) = self
+            .start_current(guild_id, channel_id, text_channel, t_cmd, 0)
+            .await
+        {
+            let snap = self.state.snapshot(self.bot, guild_id.get());
+            if snap.len() == 1 && snap[0].query == query {
+                self.state.pop_front(self.bot, guild_id.get());
+            }
+            return Err(e);
+        }
         Ok(PlayOutcome::Started)
     }
 
@@ -140,6 +236,7 @@ impl PlayerEngine {
         channel_id: ChannelId,
         text_channel: ChannelId,
         t_cmd: Instant,
+        seek_secs: u64,
     ) -> Result<()> {
         let cur = self
             .state
@@ -149,26 +246,36 @@ impl PlayerEngine {
             .context("fila vazia ao iniciar")?;
         let gen = self.state.generation(self.bot, guild_id.get());
 
-        // 1) Join + resolve em paralelo: UMA chamada de yt-dlp devolve
-        // metadado + URL de stream + http_headers. O ffmpeg SÓ abre URL
-        // direta de mídia (googlevideo) — nunca watch URL nem `ytsearch1:`.
+        // 1) Join + resolve em paralelo. Prefetch aproveita URL já resolvida.
         let t_join = Instant::now();
-        // Semáforo: 1 yt-dlp por vez (com timeout de espera = timeout do resolve).
-        let _permit = tokio::time::timeout(YTDLP_TIMEOUT, resolve_semaphore().acquire())
-            .await
-            .context("fila de resolução cheia (timeout de espera)")?
-            .map_err(|e| anyhow::anyhow!("semáforo de resolução: {e}"))?;
-        let (join_res, resolve_res) = tokio::join!(
-            crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id),
-            resolve_track(&cur.query, &cur.requested_by),
-        );
+        let prefetched = self.take_prefetched(guild_id.get(), &cur.query).await;
+        let (join_res, resolved) = if let Some(p) = prefetched {
+            let join_res =
+                crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id).await;
+            info!("[perf] usando prefetch para {:?}", cur.query);
+            (join_res, p)
+        } else {
+            // resolve_track já tem semáforo global + timeout próprio; retry 1x aqui.
+            let (join_res, resolve_res) = tokio::join!(
+                crate::voice::join_channel(&self.songbird, self.bot, guild_id, channel_id),
+                async {
+                    match resolve_track(&cur.query, &cur.requested_by).await {
+                        Ok(r) => Ok(r),
+                        Err(e) => {
+                            warn!("[perf] resolve falhou, retry 1x: {e:#}");
+                            resolve_track(&cur.query, &cur.requested_by).await
+                        }
+                    }
+                }
+            );
+            (join_res, resolve_res?)
+        };
         let handler_lock = join_res?;
         info!(
             "[perf] join concluído em {:?} (desde comando: {:?})",
             t_join.elapsed(),
             t_cmd.elapsed()
         );
-        let resolved = resolve_res?;
         info!(
             bot = self.bot.name(),
             "[perf] yt-dlp terminado: '{}' ({}s)",
@@ -180,6 +287,32 @@ impl PlayerEngine {
             .state
             .resolve_current(self.bot, guild_id.get(), resolved.track.clone())
             .unwrap_or(gen);
+        // Atualiza painel com metadados resolvidos.
+        let (pch, pmsg, pelapsed, ppaused) = {
+            let live = Self::live_guard();
+            let live = live.lock().await;
+            live.get(&guild_id.get())
+                .map(|l| {
+                    (
+                        l.panel_channel,
+                        l.panel_message,
+                        Self::elapsed_now(l),
+                        l.paused_at.is_some(),
+                    )
+                })
+                .unwrap_or((text_channel, None, seek_secs as f64, false))
+        };
+        Self::update_panel(
+            &self.http,
+            &self.state,
+            self.bot,
+            guild_id.get(),
+            pch,
+            pmsg,
+            pelapsed,
+            ppaused,
+        )
+        .await;
         let (stream_url, headers) = match &resolved.stream {
             Some(s) => (s.url.clone(), s.headers.clone()),
             None => (resolved.track.url.clone(), None),
@@ -187,30 +320,43 @@ impl PlayerEngine {
 
         // 2) ffmpeg (URL direta + headers) → AudioSource → RawAdapter → play.
         let t_stream = Instant::now();
-        let (stdout, guard) =
-            match crate::audio::source::spawn_ffmpeg(&stream_url, headers.as_deref()) {
-                Ok((out, ff)) => {
+        let fx = AudioFx::from_state(self.state.nightcore_rate(self.bot, guild_id.get()));
+        let af = fx.ffmpeg_af();
+        let (stdout, guard) = match crate::audio::source::spawn_ffmpeg(
+            &stream_url,
+            headers.as_deref(),
+            seek_secs,
+            af.as_deref(),
+        ) {
+            Ok((out, ff)) => {
+                let mut g = ChildGuard::new(&cur.query);
+                g.set_ffmpeg(ff);
+                (out, g)
+            }
+            Err(e) => {
+                // Fallback UMA vez: yt-dlp -o - | ffmpeg (só se parecer 403).
+                let msg = format!("{e:#}");
+                if msg.contains("403") || msg.contains("Forbidden") {
+                    warn!("ffmpeg 403 — fallback yt-dlp -o - (1x)");
+                    let af2 =
+                        AudioFx::from_state(self.state.nightcore_rate(self.bot, guild_id.get()))
+                            .ffmpeg_af();
+                    let (yt, out, ff) = crate::audio::source::spawn_fallback(
+                        &resolved.track.url,
+                        seek_secs,
+                        af2.as_deref(),
+                    )?;
                     let mut g = ChildGuard::new(&cur.query);
                     g.set_ffmpeg(ff);
+                    g.set_fallback_ytdlp(yt);
                     (out, g)
+                } else {
+                    return Err(e);
                 }
-                Err(e) => {
-                    // Fallback UMA vez: yt-dlp -o - | ffmpeg (só se parecer 403).
-                    let msg = format!("{e:#}");
-                    if msg.contains("403") || msg.contains("Forbidden") {
-                        warn!("ffmpeg 403 — fallback yt-dlp -o - (1x)");
-                        let (yt, out, ff) =
-                            crate::audio::source::spawn_fallback(&resolved.track.url)?;
-                        let mut g = ChildGuard::new(&cur.query);
-                        g.set_ffmpeg(ff);
-                        g.set_fallback_ytdlp(yt);
-                        (out, g)
-                    } else {
-                        return Err(e);
-                    }
-                }
-            };
+            }
+        };
         let gains = LiveGains::new();
+        gains.set_bass_db(self.state.bass_db(self.bot, guild_id.get()));
         let source = AudioSource::new(stdout, gains.clone());
         let adapter = RawAdapter::new(source, 48_000, 2);
         let input = songbird::input::Input::from(adapter);
@@ -263,21 +409,49 @@ impl PlayerEngine {
             let live = Self::live_guard();
             let mut live = live.lock().await;
             if let Some(old) = live.remove(&guild_id.get()) {
+                Self::disable_panel(&self.http, old.panel_channel, old.panel_message).await;
                 drop(old);
             }
+            let panel_message = Self::send_panel(
+                &self.http,
+                &self.state,
+                self.bot,
+                guild_id.get(),
+                text_channel,
+                None,
+                seek_secs as f64,
+                false,
+            )
+            .await;
             live.insert(
                 guild_id.get(),
                 LivePlayback {
                     started_at: Instant::now(),
+                    started_wall: Instant::now(),
+                    paused_accum: std::time::Duration::ZERO,
+                    paused_at: None,
                     track_title: resolved.track.title.clone(),
                     expected_duration: resolved.track.duration,
                     guard,
                     handle,
                     gains,
                     generation: gen,
+                    panel_channel: text_channel,
+                    panel_message,
+                    seek_offset: seek_secs,
+                    fx,
                 },
             );
         }
+        self.state
+            .push_recent(self.bot, guild_id.get(), cur.query.clone());
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            eng.panel_ticker(guild_id, gen).await;
+        });
+        self.maybe_prefetch_next(guild_id.get(), gen);
+        self.maybe_start_autoplay_fill(guild_id, gen);
+        self.watchdog_start(guild_id, channel_id, text_channel, gen);
         info!(
             "[perf] faixa tocando em {:?} (desde comando)",
             t_cmd.elapsed()
@@ -300,22 +474,39 @@ impl PlayerEngine {
             info!("[perf] End ignorado (gen velha {gen} != atual {cur_gen})");
             return;
         }
-        // Captura dados do live ANTES do stop (para a mensagem de erro).
-        let (elapsed, title, expected) = {
+        // Captura dados do live ANTES do stop (para a mensagem de erro/autoplay).
+        let (elapsed, title, expected, cur_query, cur_url) = {
             let live = Self::live_guard();
             let live = live.lock().await;
+            let cur = self
+                .state
+                .snapshot(self.bot, guild_id.get())
+                .first()
+                .cloned();
+            let (cur_q, cur_u) = cur
+                .map(|t| (t.query.clone(), t.url.clone()))
+                .unwrap_or_default();
             match live.get(&guild_id.get()) {
                 Some(l) => (
                     l.started_at.elapsed(),
                     l.track_title.clone(),
                     l.expected_duration,
+                    cur_q,
+                    cur_u,
                 ),
-                None => (std::time::Duration::from_secs(999), String::new(), None),
+                None => (
+                    std::time::Duration::from_secs(999),
+                    String::new(),
+                    None,
+                    cur_q,
+                    cur_u,
+                ),
             }
         };
         self.stop_live(guild_id).await;
-        self.state.pop_front(self.bot, guild_id.get());
-        if is_premature_end(elapsed.as_secs_f64(), expected) {
+        let premature = is_premature_end(elapsed.as_secs_f64(), expected);
+        if premature {
+            self.state.pop_front(self.bot, guild_id.get());
             warn!(
                 bot = self.bot.name(),
                 "[perf] ERRO: faixa '{}' terminou em {:?} (esperado {:?}s) — ffmpeg falhou?",
@@ -323,7 +514,6 @@ impl PlayerEngine {
                 elapsed,
                 expected
             );
-            // Nunca sair em silêncio: avisa no canal de texto.
             let _ = text_channel
                 .say(
                     &self.http,
@@ -333,24 +523,45 @@ impl PlayerEngine {
                     ),
                 )
                 .await;
-            // Continua a fila (se houver próxima) em vez de sair mudo.
-            if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
-                crate::voice::leave_channel(&self.songbird, guild_id).await;
-            } else if let Err(e) = self
-                .start_current(guild_id, channel_id, text_channel, Instant::now())
-                .await
-            {
-                warn!("falha ao avançar fila após erro: {e:#}");
-            }
-            return;
+        } else if self.state.loop_enabled(self.bot, guild_id.get()) {
+            // loop: mantém queue[0]
+        } else {
+            self.state.pop_front(self.bot, guild_id.get());
         }
+
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
-            crate::voice::leave_channel(&self.songbird, guild_id).await;
-            info!("[perf] fila esgotada — saiu do canal");
+            if self.state.autoplay_enabled(self.bot, guild_id.get()) {
+                self.wait_autoplay_fill(guild_id, std::time::Duration::from_secs(30))
+                    .await;
+                let empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
+                if empty
+                    && self
+                        .autoplay_enqueue(guild_id, &title, &cur_query, &cur_url)
+                        .await
+                {
+                    if let Err(e) = self
+                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                        .await
+                    {
+                        warn!("falha ao iniciar autoplay: {e:#}");
+                    }
+                    return;
+                }
+                if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
+                    if let Err(e) = self
+                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                        .await
+                    {
+                        warn!("falha ao iniciar autoplay preenchido: {e:#}");
+                    }
+                    return;
+                }
+            }
+            info!("[perf] fila esgotada — permanecendo no canal");
             return;
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, Instant::now())
+            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
             .await
         {
             warn!("falha ao avançar fila: {e:#}");
@@ -364,18 +575,47 @@ impl PlayerEngine {
         channel_id: ChannelId,
         text_channel: ChannelId,
     ) -> Result<bool> {
-        if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
+        let snap = self.state.snapshot(self.bot, guild_id.get());
+        if snap.is_empty() {
             return Ok(false);
         }
+        let cur = snap.first().cloned();
         // Bump invalida o End da faixa antiga que vai chegar logo depois.
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
         self.state.pop_front(self.bot, guild_id.get());
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
-            crate::voice::leave_channel(&self.songbird, guild_id).await;
+            if self.state.autoplay_enabled(self.bot, guild_id.get()) {
+                self.wait_autoplay_fill(guild_id, std::time::Duration::from_secs(30))
+                    .await;
+                let empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
+                if let Some(cur) = cur.as_ref() {
+                    if empty
+                        && self
+                            .autoplay_enqueue(guild_id, &cur.title, &cur.query, &cur.url)
+                            .await
+                    {
+                        if let Err(e) = self
+                            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                            .await
+                        {
+                            warn!("falha ao iniciar autoplay após skip: {e:#}");
+                        }
+                        return Ok(true);
+                    }
+                }
+                if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
+                    if let Err(e) = self
+                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                        .await
+                    {
+                        warn!("falha ao iniciar autoplay preenchido após skip: {e:#}");
+                    }
+                }
+            }
             return Ok(true);
         }
-        self.start_current(guild_id, channel_id, text_channel, Instant::now())
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
             .await?;
         Ok(true)
     }
@@ -389,20 +629,158 @@ impl PlayerEngine {
         Ok(n)
     }
 
-    pub async fn pause(&self, guild_id: GuildId) -> bool {
+    /// Limpa fila futura mantendo a faixa atual.
+    pub fn clear_queue(&self, guild_id: GuildId) -> usize {
+        self.state.clear_upcoming(self.bot, guild_id.get())
+    }
+
+    pub async fn restart(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+    ) -> Result<bool> {
+        if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
+            return Ok(false);
+        }
+        self.state.bump_generation(self.bot, guild_id.get());
+        self.stop_live(guild_id).await;
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+            .await?;
+        Ok(true)
+    }
+
+    pub async fn seek(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        secs: u64,
+    ) -> Result<bool> {
+        if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
+            return Ok(false);
+        }
+        self.state.bump_generation(self.bot, guild_id.get());
+        self.stop_live(guild_id).await;
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), secs)
+            .await?;
+        Ok(true)
+    }
+
+    pub async fn set_bass(&self, guild_id: GuildId, db: f32) -> f32 {
+        let db = self
+            .state
+            .set_bass_db(self.bot, guild_id.get(), db.max(0.0));
+        let live = Self::live_guard();
+        let live = live.lock().await;
+        if let Some(l) = live.get(&guild_id.get()) {
+            l.gains.set_bass_db(db);
+        }
+        db
+    }
+
+    pub async fn set_nightcore(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        rate: f32,
+    ) -> Result<f32> {
+        let rate = if rate <= 0.0 {
+            1.0
+        } else {
+            rate.clamp(0.5, 3.0)
+        };
+        let rate = self
+            .state
+            .set_nightcore_rate(self.bot, guild_id.get(), rate);
+        self.restart_with_fx(guild_id, channel_id, text_channel)
+            .await?;
+        Ok(rate)
+    }
+
+    async fn restart_with_fx(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+    ) -> Result<()> {
+        let (elapsed, has_live) = {
+            let live = Self::live_guard();
+            let live = live.lock().await;
+            match live.get(&guild_id.get()) {
+                Some(l) => (Self::elapsed_now(l) as u64, true),
+                None => (0, false),
+            }
+        };
+        if !has_live {
+            return Ok(());
+        }
+        self.state.bump_generation(self.bot, guild_id.get());
+        self.stop_live(guild_id).await;
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), elapsed)
+            .await
+    }
+
+    pub async fn is_paused(&self, guild_id: GuildId) -> bool {
         let live = Self::live_guard();
         let live = live.lock().await;
         live.get(&guild_id.get())
-            .map(|l| l.handle.pause().is_ok())
-            .unwrap_or(false)
+            .is_some_and(|l| l.paused_at.is_some())
+    }
+
+    pub async fn pause(&self, guild_id: GuildId) -> bool {
+        let live = Self::live_guard();
+        let mut live = live.lock().await;
+        let Some(l) = live.get_mut(&guild_id.get()) else {
+            return false;
+        };
+        let ok = l.handle.pause().is_ok();
+        if ok && l.paused_at.is_none() {
+            l.paused_at = Some(Instant::now());
+            let (ch, msg, elapsed) = (l.panel_channel, l.panel_message, Self::elapsed_now(l));
+            drop(live);
+            Self::update_panel(
+                &self.http,
+                &self.state,
+                self.bot,
+                guild_id.get(),
+                ch,
+                msg,
+                elapsed,
+                true,
+            )
+            .await;
+        }
+        ok
     }
 
     pub async fn resume(&self, guild_id: GuildId) -> bool {
         let live = Self::live_guard();
-        let live = live.lock().await;
-        live.get(&guild_id.get())
-            .map(|l| l.handle.play().is_ok())
-            .unwrap_or(false)
+        let mut live = live.lock().await;
+        let Some(l) = live.get_mut(&guild_id.get()) else {
+            return false;
+        };
+        let ok = l.handle.play().is_ok();
+        if ok {
+            if let Some(paused_at) = l.paused_at.take() {
+                l.paused_accum += paused_at.elapsed();
+            }
+            let (ch, msg, elapsed) = (l.panel_channel, l.panel_message, Self::elapsed_now(l));
+            drop(live);
+            Self::update_panel(
+                &self.http,
+                &self.state,
+                self.bot,
+                guild_id.get(),
+                ch,
+                msg,
+                elapsed,
+                false,
+            )
+            .await;
+        }
+        ok
     }
 
     /// Foto da fila para `!queue`.
@@ -411,13 +789,572 @@ impl PlayerEngine {
         self.state.snapshot(self.bot, guild_id.get())
     }
 
+    #[must_use]
+    pub fn remove(&self, guild_id: GuildId, pos: usize) -> Option<QueueTrack> {
+        self.state.remove_at(self.bot, guild_id.get(), pos)
+    }
+
+    #[must_use]
+    pub fn move_queue(&self, guild_id: GuildId, from: usize, to: usize) -> Option<String> {
+        self.state.move_next(self.bot, guild_id.get(), from, to)
+    }
+
+    #[must_use]
+    pub fn shuffle(&self, guild_id: GuildId) -> bool {
+        self.state.shuffle_next(self.bot, guild_id.get())
+    }
+
+    #[must_use]
+    pub fn toggle_loop(&self, guild_id: GuildId) -> bool {
+        self.state.toggle_loop(self.bot, guild_id.get())
+    }
+
+    #[must_use]
+    pub fn loop_enabled(&self, guild_id: GuildId) -> bool {
+        self.state.loop_enabled(self.bot, guild_id.get())
+    }
+
+    pub fn toggle_autoplay(self: &Arc<Self>, guild_id: GuildId) -> bool {
+        let on = self.state.toggle_autoplay(self.bot, guild_id.get());
+        if on {
+            let gen = self.state.generation(self.bot, guild_id.get());
+            self.maybe_start_autoplay_fill(guild_id, gen);
+        } else {
+            let gid = guild_id.get();
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                eng.autoplay_fill.lock().await.remove(&gid);
+            });
+        }
+        on
+    }
+
+    #[must_use]
+    pub fn autoplay_enabled(&self, guild_id: GuildId) -> bool {
+        self.state.autoplay_enabled(self.bot, guild_id.get())
+    }
+
+    pub async fn enqueue_tracks(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        tracks: Vec<QueueTrack>,
+    ) -> Result<usize> {
+        self.enqueue_tracks_inner(guild_id, channel_id, text_channel, tracks, false)
+            .await
+    }
+
+    pub async fn enqueue_tracks_next(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        tracks: Vec<QueueTrack>,
+    ) -> Result<usize> {
+        self.enqueue_tracks_inner(guild_id, channel_id, text_channel, tracks, true)
+            .await
+    }
+
+    async fn enqueue_tracks_inner(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        mut tracks: Vec<QueueTrack>,
+        front: bool,
+    ) -> Result<usize> {
+        anyhow::ensure!(!tracks.is_empty(), "nenhuma faixa para enfileirar");
+        let was_empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
+        let mut added = 0usize;
+        if front && !was_empty {
+            for t in tracks.drain(..).rev() {
+                if self
+                    .state
+                    .insert_after_current(self.bot, guild_id.get(), t)
+                    .is_some()
+                {
+                    added += 1;
+                }
+            }
+        } else {
+            for t in tracks.drain(..) {
+                if self.state.push(self.bot, guild_id.get(), t).is_some() {
+                    added += 1;
+                }
+            }
+        }
+        anyhow::ensure!(added > 0, "fila cheia (500)");
+        if was_empty {
+            self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                .await?;
+        } else {
+            let gen = self.state.generation(self.bot, guild_id.get());
+            self.maybe_prefetch_next(guild_id.get(), gen);
+        }
+        Ok(added)
+    }
+
+    fn elapsed_now(l: &LivePlayback) -> f64 {
+        let mut paused = l.paused_accum;
+        if let Some(p) = l.paused_at {
+            paused += p.elapsed();
+        }
+        l.seek_offset as f64
+            + l.started_wall
+                .elapsed()
+                .saturating_sub(paused)
+                .as_secs_f64()
+    }
+
+    fn remaining_secs(&self, guild_id: u64) -> Option<f64> {
+        let live = Self::live_guard();
+        let live = live.try_lock().ok()?;
+        let l = live.get(&guild_id)?;
+        let dur = l.expected_duration?;
+        Some((dur - Self::elapsed_now(l)).max(0.0))
+    }
+
+    async fn take_prefetched(&self, guild_id: u64, query: &str) -> Option<ResolvedTrack> {
+        let pf_guard = Self::prefetch_guard();
+        let mut pf = pf_guard.lock().await;
+        let p = pf.get(&guild_id)?;
+        if p.query != query {
+            return None;
+        }
+        if p.at.elapsed().as_secs() >= PREFETCH_URL_TTL_SECS {
+            pf.remove(&guild_id);
+            return None;
+        }
+        Some(pf.remove(&guild_id)?.resolved)
+    }
+
+    fn maybe_prefetch_next(self: &Arc<Self>, guild_id: u64, gen: u64) {
+        let snap = self.state.snapshot(self.bot, guild_id);
+        if snap.len() < 2 {
+            return;
+        }
+        let next = snap[1].clone();
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            if eng.state.generation(eng.bot, guild_id) != gen {
+                return;
+            }
+            {
+                let pf_guard = Self::prefetch_guard();
+                let pf = pf_guard.lock().await;
+                if let Some(p) = pf.get(&guild_id) {
+                    if p.query == next.query && p.at.elapsed().as_secs() < PREFETCH_URL_TTL_SECS {
+                        return;
+                    }
+                }
+            }
+            // try_acquire: não bloqueia play/skip do usuário; se ocupado, tenta depois.
+            let Ok(_permit) = resolve_semaphore().try_acquire() else {
+                let eng2 = Arc::clone(&eng);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    eng2.maybe_prefetch_next(guild_id, gen);
+                });
+                return;
+            };
+            if eng.state.generation(eng.bot, guild_id) != gen {
+                return;
+            }
+            let snap = eng.state.snapshot(eng.bot, guild_id);
+            if !snap.get(1).is_some_and(|t| t.query == next.query) {
+                return;
+            }
+            info!("[perf] prefetch iniciando: {:?}", next.query);
+            match resolve_track(&next.query, &next.requested_by).await {
+                Ok(resolved) => {
+                    if eng.state.generation(eng.bot, guild_id) != gen {
+                        return;
+                    }
+                    let snap = eng.state.snapshot(eng.bot, guild_id);
+                    if snap.get(1).is_some_and(|t| t.query == next.query) {
+                        info!("[perf] prefetch pronto: {:?}", next.query);
+                        let pf_guard = Self::prefetch_guard();
+                        pf_guard.lock().await.insert(
+                            guild_id,
+                            Prefetched {
+                                query: next.query,
+                                resolved,
+                                at: Instant::now(),
+                            },
+                        );
+                    }
+                }
+                Err(e) => warn!("[perf] prefetch falhou: {e:#}"),
+            }
+        });
+    }
+
+    fn panel_flags(state: &PlaybackState, bot: BotId, guild_id: u64) -> crate::ui::PanelFlags {
+        crate::ui::PanelFlags {
+            autoplay: state.autoplay_enabled(bot, guild_id),
+            loop_enabled: state.loop_enabled(bot, guild_id),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_panel(
+        http: &Arc<Http>,
+        state: &PlaybackState,
+        bot: BotId,
+        guild_id: u64,
+        channel: ChannelId,
+        old: Option<MessageId>,
+        elapsed: f64,
+        paused: bool,
+    ) -> Option<MessageId> {
+        let snap = state.snapshot(bot, guild_id);
+        let track = snap.first()?;
+        let flags = Self::panel_flags(state, bot, guild_id);
+        let msg = crate::ui::now_playing_message(track, elapsed, &flags, paused);
+        let sent = channel.send_message(http, msg).await.ok()?;
+        if let Some(old_id) = old.filter(|o| *o != sent.id) {
+            let _ = channel.delete_message(http, old_id).await;
+        }
+        Some(sent.id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_panel(
+        http: &Arc<Http>,
+        state: &PlaybackState,
+        bot: BotId,
+        guild_id: u64,
+        channel: ChannelId,
+        msg: Option<MessageId>,
+        elapsed: f64,
+        paused: bool,
+    ) {
+        let Some(msg_id) = msg else { return };
+        let snap = state.snapshot(bot, guild_id);
+        let Some(track) = snap.first() else { return };
+        let flags = Self::panel_flags(state, bot, guild_id);
+        let edit = crate::ui::now_playing_edit(track, elapsed, &flags, paused);
+        let _ = channel.edit_message(http, msg_id, edit).await;
+    }
+
+    async fn disable_panel(http: &Arc<Http>, channel: ChannelId, msg: Option<MessageId>) {
+        let Some(msg_id) = msg else { return };
+        let edit = EditMessage::new().components(Vec::new());
+        let _ = channel.edit_message(http, msg_id, edit).await;
+    }
+
+    fn autoplay_seeds(
+        &self,
+        guild_id: GuildId,
+        title: &str,
+        query: &str,
+        url: &str,
+    ) -> Vec<QueueTrack> {
+        let snap = self.state.snapshot(self.bot, guild_id.get());
+        let mut seed_keys: Vec<String> = Vec::new();
+        let mut push_key = |q: &str, u: &str| {
+            let key = if !u.is_empty() {
+                u.to_string()
+            } else {
+                q.to_string()
+            };
+            if !key.is_empty() && !seed_keys.iter().any(|k| k == &key) {
+                seed_keys.push(key);
+            }
+        };
+        push_key(query, url);
+        for t in snap.iter().take(5) {
+            push_key(&t.query, &t.url);
+        }
+        for q in self
+            .state
+            .recent_queries(self.bot, guild_id.get())
+            .into_iter()
+            .rev()
+            .take(5)
+        {
+            if !seed_keys.iter().any(|k| k == &q) {
+                seed_keys.push(q);
+            }
+        }
+
+        let mut seeds = Vec::new();
+        let mut cur = snap
+            .first()
+            .cloned()
+            .unwrap_or_else(|| QueueTrack::pending(query, "Autoplay"));
+        if !title.is_empty() {
+            cur.title = title.to_string();
+        }
+        if !query.is_empty() {
+            cur.query = query.to_string();
+        }
+        if !url.is_empty() {
+            cur.url = url.to_string();
+        }
+        seeds.push(cur);
+        for key in seed_keys.into_iter().skip(1).take(4) {
+            let mut t = QueueTrack::pending(&key, "Autoplay");
+            if key.starts_with("http") {
+                t.url = key.clone();
+                t.title.clear();
+            }
+            seeds.push(t);
+        }
+        seeds
+    }
+
+    async fn autoplay_enqueue(
+        &self,
+        guild_id: GuildId,
+        title: &str,
+        query: &str,
+        url: &str,
+    ) -> bool {
+        let seeds = self.autoplay_seeds(guild_id, title, query, url);
+        let mut recent = self.state.recent_queries(self.bot, guild_id.get());
+        let mut added = 0usize;
+        for seed in seeds {
+            let related = match crate::resolve::resolve_related(&seed, "Autoplay").await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("autoplay: seed '{}' falhou: {e:#}", seed.query);
+                    continue;
+                }
+            };
+            for mut t in related {
+                let key = if !t.url.is_empty() {
+                    t.url.clone()
+                } else {
+                    t.query.clone()
+                };
+                if key.is_empty()
+                    || recent.iter().any(|q| q == &key)
+                    || self
+                        .state
+                        .snapshot(self.bot, guild_id.get())
+                        .iter()
+                        .any(|q| q.query == key || (!t.url.is_empty() && q.url == t.url))
+                {
+                    continue;
+                }
+                t.requested_by.clear();
+                t.query = key.clone();
+                recent.push(key.clone());
+                self.state.push_recent(self.bot, guild_id.get(), key);
+                if self.state.push(self.bot, guild_id.get(), t).is_some() {
+                    added += 1;
+                }
+                if added >= 5 {
+                    break;
+                }
+            }
+            if added >= 5 {
+                break;
+            }
+        }
+        if added > 0 {
+            info!("[autoplay] enfileiradas {added} relacionadas para '{title}'");
+        } else {
+            warn!("[autoplay] nenhuma relacionada encontrada para '{title}'");
+        }
+        added > 0
+    }
+
+    fn maybe_start_autoplay_fill(self: &Arc<Self>, guild_id: GuildId, gen: u64) {
+        let gid = guild_id.get();
+        let snap = self.state.snapshot(self.bot, gid);
+        if snap.len() != 1 || !self.state.autoplay_enabled(self.bot, gid) {
+            return;
+        }
+        let Some(cur) = snap.first().cloned() else {
+            return;
+        };
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            let notify = {
+                let mut map = eng.autoplay_fill.lock().await;
+                if let Some(f) = map.get(&gid) {
+                    if f.gen == gen {
+                        return;
+                    }
+                }
+                let n = Arc::new(tokio::sync::Notify::new());
+                map.insert(
+                    gid,
+                    AutoplayFill {
+                        gen,
+                        done: n.clone(),
+                    },
+                );
+                n
+            };
+            let should = eng.state.generation(eng.bot, gid) == gen
+                && eng.state.autoplay_enabled(eng.bot, gid)
+                && eng.state.snapshot(eng.bot, gid).len() == 1;
+            if should {
+                let _ = eng
+                    .autoplay_enqueue(guild_id, &cur.title, &cur.query, &cur.url)
+                    .await;
+            }
+            {
+                let mut map = eng.autoplay_fill.lock().await;
+                if map.get(&gid).is_some_and(|f| f.gen == gen) {
+                    map.remove(&gid);
+                }
+            }
+            notify.notify_waiters();
+        });
+    }
+
+    async fn wait_autoplay_fill(&self, guild_id: GuildId, timeout: std::time::Duration) -> bool {
+        let notify = {
+            let map = self.autoplay_fill.lock().await;
+            map.get(&guild_id.get()).map(|f| f.done.clone())
+        };
+        let Some(notify) = notify else { return false };
+        let _ = tokio::time::timeout(timeout, notify.notified()).await;
+        true
+    }
+
+    async fn panel_ticker(self: Arc<Self>, guild_id: GuildId, gen: u64) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        tick.tick().await; // primeiro tick imediato
+        loop {
+            tick.tick().await;
+            let cur_gen = self.state.generation(self.bot, guild_id.get());
+            if cur_gen != gen {
+                break;
+            }
+            let (ch, msg, elapsed, paused, has) = {
+                let live = Self::live_guard();
+                let live = live.lock().await;
+                match live.get(&guild_id.get()) {
+                    Some(l) if l.generation == gen => (
+                        l.panel_channel,
+                        l.panel_message,
+                        Self::elapsed_now(l),
+                        l.paused_at.is_some(),
+                        true,
+                    ),
+                    _ => (ChannelId::new(1), None, 0.0, false, false),
+                }
+            };
+            if !has {
+                break;
+            }
+            if !paused {
+                Self::update_panel(
+                    &self.http,
+                    &self.state,
+                    self.bot,
+                    guild_id.get(),
+                    ch,
+                    msg,
+                    elapsed,
+                    paused,
+                )
+                .await;
+                let remaining = self.remaining_secs(guild_id.get());
+                if remaining
+                    .map(|r| r <= PREFETCH_TRIGGER_SECS as f64)
+                    .unwrap_or(true)
+                {
+                    self.maybe_prefetch_next(guild_id.get(), gen);
+                }
+            }
+        }
+    }
+
+    fn watchdog_start(
+        self: &Arc<Self>,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        text_channel: ChannelId,
+        gen: u64,
+    ) {
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            if eng.state.generation(eng.bot, guild_id.get()) != gen {
+                return;
+            }
+            let (handle, started_wall) = {
+                let live = Self::live_guard();
+                let live = live.lock().await;
+                match live.get(&guild_id.get()).filter(|l| l.generation == gen) {
+                    Some(l) => (l.handle.clone(), l.started_wall),
+                    None => return,
+                }
+            };
+            let playing = matches!(
+                handle.get_info().await.map(|i| i.playing),
+                Ok(songbird::tracks::PlayMode::Play)
+            );
+            if playing && started_wall.elapsed() >= std::time::Duration::from_secs(2) {
+                return;
+            }
+            warn!(
+                bot = eng.bot.name(),
+                "[watchdog] faixa não iniciou em 20s — reiniciando"
+            );
+            let _ = text_channel
+                .say(
+                    &eng.http,
+                    "⚠️ Faixa demorou para iniciar, tentando novamente...",
+                )
+                .await;
+            eng.state.bump_generation(eng.bot, guild_id.get());
+            eng.stop_live(guild_id).await;
+            let eng2 = Arc::clone(&eng);
+            tokio::spawn(async move {
+                if let Err(e) = eng2
+                    .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                    .await
+                {
+                    warn!("watchdog retry falhou: {e:#}");
+                    let _ = text_channel.say(&eng2.http, format!("❌ {e:#}")).await;
+                }
+            });
+        });
+    }
+
     async fn stop_live(&self, guild_id: GuildId) {
         let live = Self::live_guard();
         let mut live = live.lock().await;
         if let Some(mut l) = live.remove(&guild_id.get()) {
             let _ = l.handle.stop();
+            Self::disable_panel(&self.http, l.panel_channel, l.panel_message).await;
             l.guard.kill_now().await;
         }
+    }
+
+    pub async fn update_panel_for_guild(&self, guild_id: GuildId) {
+        let live = Self::live_guard();
+        let (ch, msg, elapsed, paused) = {
+            let live = live.lock().await;
+            let Some(l) = live.get(&guild_id.get()) else {
+                return;
+            };
+            (
+                l.panel_channel,
+                l.panel_message,
+                Self::elapsed_now(l),
+                l.paused_at.is_some(),
+            )
+        };
+        Self::update_panel(
+            &self.http,
+            &self.state,
+            self.bot,
+            guild_id.get(),
+            ch,
+            msg,
+            elapsed,
+            paused,
+        )
+        .await;
     }
 
     /// Geração ao-vivo (para testes).

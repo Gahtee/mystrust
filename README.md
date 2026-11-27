@@ -1,14 +1,26 @@
 # MystMusic (Rust)
 
-Bot de música para Discord, reescrito em Rust. Um processo por instância
+Bot de música para Discord em Rust. Um processo por instância
 (`myst1` com `!`, `myst2` com `.`), estado por (bot, servidor).
 
-## Fase 0 — esqueleto
+## Estado atual
 
-- `!ping` (myst1) / `.ping` (myst2) respondem `pong`.
-- SQLite com as tabelas do bot JS + índices (`db/mystmusic.db`).
-- `tracing` com filtro via `RUST_LOG`; tempos com prefixo `[perf]`.
-- systemd de exemplo em `systemd/` (serviço template + timer do yt-dlp).
+Implementado (MVP de reprodução + utilitários de baixo custo):
+
+- Prefixo por instância, `ping`, `help`.
+- Reprodução: `play`/`p`, `playsc` (SoundCloud search), `playnow`/`pn`, `skip`, `stop`, `pause`, `resume`, `restart`, `seek`, `queue`, `np`.
+- Fila: `remove`, `move`, `shuffle`, `loop`.
+- Histórico: `history` (lê `play_logs` no SQLite; play start/fail são registrados).
+- Voz: join com checagem de permissão/lotação, timeout+retry, autoleave canal vazio, shutdown limpo SIGINT/SIGTERM.
+- Áudio: yt-dlp resolve metadado+URL direta; ffmpeg→PCM s16le 48k→songbird. Semáforo 1 yt-dlp/processo. Fallback 403 via `yt-dlp -o - | ffmpeg`. Cookies opcionais via `YTDLP_COOKIES_PATH` (ou `cookies.txt`).
+- SQLite com schema compatível (`play_logs`, `playlists`, `playlist_tracks`) e índices.
+- Slash: deploy/clear por guild; comandos base + `autoplay` + `playlist/playlists`.
+- Painel com botões incluindo autoplay; playlists estilo JS sem curtidas; autoplay por Mix/relacionadas YouTube com anti-repetição.
+- Spotify: track/album/playlist/artist/show. Com `SPOTIFY_CLIENT_ID/SECRET` usa API oficial e pagina playlist inteira; sem credenciais usa embed e avisa limite ~100.
+- Bass ao vivo (sem reiniciar faixa) e nightcore por restart ffmpeg; histórico paginado com botões/goto modal; goto modal em fila/playlists.
+- Paridade de comandos/UX (parcial): aliases comuns (`fs`, `dc`, `nowplaying`, `playnext`), `/clear` e `!clear` para limpar fila futura, mensagens claras para `back/volume` ainda não portados.
+
+Ainda não portado do JS (exceto SFX de entrada, fora de escopo): mixer overlay/SFX, prefetch/reconexão avançada de paridade, `back/previous`, `volume` global, e demais paridades menores de UX/comportamento.
 
 ## Configuração
 
@@ -19,39 +31,80 @@ cp .env.example .env        # myst1 (PREFIX=!)
 
 Nunca commite `.env*` com valores (só os `.example` vão ao git).
 
-Variáveis do yt-dlp (`.env`):
+Variáveis relevantes:
 
-- `DENO_PATH`: caminho absoluto do binário deno (ex.
-  `/home/gahtee/.deno/bin/deno`). O bot usa
-  `--js-runtimes deno:<DENO_PATH>` primeiro e `node` de reserva
-  (fallback automático do yt-dlp + aviso no log se o deno faltar).
-  Sem systemd/PATH confiável, o caminho absoluto é obrigatório.
+- `TOKEN`, `CLIENT`, `MYST_ID`, `PREFIX`, `GUILDS`, `OWNER_IDS`, `DATABASE_PATH`, `RUST_LOG`.
+- `DENO_PATH`: caminho absoluto do deno (solver JS do yt-dlp). O bot usa `deno:<DENO_PATH>` primeiro e `node` de reserva.
+- `YTDLP_COOKIES_PATH`: cookies Netscape para yt-dlp (opcional; fallback `cookies.txt` se existir).
+- `SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`: opcionais; habilitam Spotify API oficial com paginação completa de playlist/álbum.
+- `ENABLE_SLASH`: reservado (deploy/controlado via CLI por enquanto).
 
-## Dependências externas (Pi, sem root)
+## Atualizar yt-dlp (Raspberry Pi 4, Ubuntu 24.04)
 
-- `yt-dlp` + `ffmpeg` no PATH (já instalados no sistema).
-- **deno** (solver do desafio JS do YouTube, ~2x mais rápido que node
-  no challenge): instalação em espaço de usuário, sem sudo:
+Este projeto usa o binário em `~/.local/bin/yt-dlp` (ou o primeiro `yt-dlp` no PATH). Atualização simples:
+
+```sh
+~/.local/bin/yt-dlp -U
+# ou, se instalado via pip/pipx:
+# python3 -m pip install -U yt-dlp
+# pipx upgrade yt-dlp
+```
+
+Script rápido:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+YTDLP="${YTDLP:-$HOME/.local/bin/yt-dlp}"
+"$YTDLP" -U
+"$YTDLP" --version
+```
+
+## Slash commands e deploy operacional
+
+Deploy (registra nas `GUILDS` do `.env`, atualiza na hora; limpa globais para evitar duplicação):
+
+```sh
+DOTENV_FILE=.env MYST_ID=myst1 cargo run -- deploy-slash
+# release:
+./target/release/mystmusic deploy-slash
+# ou script:
+./scripts/deploy-slash.sh
+```
+
+Limpar: `cargo run -- clear-slash`.
+
+Deploy completo (build release + deploy slash + restart systemd se instalado):
+
+```sh
+DOTENV_FILE=.env MYST_ID=myst1 SERVICE=mystmusic@myst1 ./scripts/deploy.sh
+```
+
+Instalar unit systemd:
+
+```sh
+./scripts/install-systemd.sh
+sudo systemctl enable --now mystmusic@myst1
+```
+
+Definições e handlers ficam em `src/slash.rs` (`definitions()` + `handle()`), para adicionar comandos novos sem espalhar lógica.
+
+## Dependências externas
+
+- `yt-dlp` + `ffmpeg` no PATH.
+- **deno** recomendado (challenge do YouTube):
 
 ```sh
 curl -fsSL https://deno.land/install.sh | DENO_INSTALL="$HOME/.deno" sh
-# confere: ~/.deno/bin/deno --version
-# no .env: DENO_PATH=$HOME/.deno/bin/deno  (caminho absoluto!)
+# no .env: DENO_PATH=$HOME/.deno/bin/deno
 ```
 
-## Build no Pi (aarch64, sem root)
+## Build
 
-Pré-requisitos do sistema (pedir ao dono para instalar com sudo):
-`build-essential cmake pkg-config libopus-dev libsqlite3-dev`.
-
-Sem eles, o build usa toolchain em espaço de usuário
-(`~/.local/bin/zig-cc` como `CC` + ninja + cmake binários locais);
-o linker do projeto está fixado em `.cargo/config.toml`.
-LTO `thin` + `codegen-units=2` no release (Fase 0: evita estouro de RAM no link).
+Pré-requisitos do sistema: `build-essential cmake pkg-config libopus-dev libsqlite3-dev`.
 
 ```sh
-export PATH="$HOME/.cargo/bin:$HOME/.local/cmake/bin:$HOME/.local/bin:/usr/bin:/bin"
-export CC="$HOME/.local/bin/zig-cc" CMAKE_GENERATOR="Ninja"
+cargo check
 cargo test
 cargo build --release
 ```
@@ -59,7 +112,7 @@ cargo build --release
 ## Testes
 
 ```sh
-cargo test   # funções puras: seek (casos do smoke.js), tempo, rádio/playlist, fila, banco
+cargo test   # formato/seek, fila/estado, db, resolve args/erros, ffmpeg args, discord routing
 cargo clippy -- -D warnings
 cargo fmt --check
 ```

@@ -13,7 +13,7 @@ strip = true
 
 [dependencies]
 tokio = { version = "=1.54.1", features = ["full"] }
-serenity = { version = "=0.12.5", default-features = false, features = ["client", "gateway", "rustls_backend", "cache", "model", "http", "voice_model"] }
+serenity = { version = "=0.12.5", default-features = false, features = ["client", "gateway", "rustls_backend", "cache", "model", "http", "voice_model", "collector", "utils"] }
 songbird = { version = "=0.6.1", default-features = false, features = ["driver", "gateway", "rustls", "serenity", "tungstenite"] }
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }

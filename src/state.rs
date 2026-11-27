@@ -46,6 +46,11 @@ pub struct GuildPlayback {
     pub queue: VecDeque<Track>,
     /// Incrementado a cada faixa nova; eventos de faixas antigas são ignorados.
     pub generation: u64,
+    pub loop_enabled: bool,
+    pub autoplay_enabled: bool,
+    pub recent_queries: VecDeque<String>,
+    pub bass_db: f32,
+    pub nightcore_rate: f32,
 }
 
 /// Chave (bot, guild_id).
@@ -87,6 +92,183 @@ impl PlaybackState {
     pub fn pop_front(&self, bot: BotId, guild_id: u64) -> Option<Track> {
         let mut map = self.inner.lock().expect("playback mutex envenenado");
         map.get_mut(&Self::key(bot, guild_id))?.queue.pop_front()
+    }
+
+    /// Insere na posição 1-based entre as próximas faixas (0 = após atual).
+    pub fn insert_after_current(&self, bot: BotId, guild_id: u64, track: Track) -> Option<usize> {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        if entry.queue.len() >= MAX_QUEUE {
+            return None;
+        }
+        let idx = 1.min(entry.queue.len());
+        entry.queue.insert(idx, track);
+        Some(idx)
+    }
+
+    /// Remove faixa por posição 1-based entre próximas (1 = queue[1]).
+    pub fn remove_at(&self, bot: BotId, guild_id: u64, pos: usize) -> Option<Track> {
+        if pos == 0 {
+            return None;
+        }
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.get_mut(&Self::key(bot, guild_id))?;
+        if pos >= entry.queue.len() {
+            return None;
+        }
+        entry.queue.remove(pos)
+    }
+
+    /// Move faixa entre posições 1-based das próximas (1 = queue[1]).
+    pub fn move_next(&self, bot: BotId, guild_id: u64, from: usize, to: usize) -> Option<String> {
+        if from == 0 || to == 0 || from == to {
+            return None;
+        }
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.get_mut(&Self::key(bot, guild_id))?;
+        let max = entry.queue.len().saturating_sub(1);
+        if from > max || to > max {
+            return None;
+        }
+        let track = entry.queue.remove(from)?;
+        let title = if track.title.is_empty() {
+            track.query.clone()
+        } else {
+            track.title.clone()
+        };
+        entry.queue.insert(to, track);
+        Some(title)
+    }
+
+    /// Embaralha as próximas faixas, mantendo `queue[0]`.
+    pub fn shuffle_next(&self, bot: BotId, guild_id: u64) -> bool {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let Some(entry) = map.get_mut(&Self::key(bot, guild_id)) else {
+            return false;
+        };
+        if entry.queue.len() <= 2 {
+            return false;
+        }
+        let mut tail: Vec<_> = entry.queue.drain(1..).collect();
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for i in (1..tail.len()).rev() {
+            let mut h = DefaultHasher::new();
+            seed.hash(&mut h);
+            i.hash(&mut h);
+            seed = h.finish() as u128;
+            let j = (seed as usize) % (i + 1);
+            tail.swap(i, j);
+        }
+        for t in tail {
+            entry.queue.push_back(t);
+        }
+        true
+    }
+
+    /// Liga/desliga loop da faixa atual.
+    pub fn toggle_loop(&self, bot: BotId, guild_id: u64) -> bool {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        entry.loop_enabled = !entry.loop_enabled;
+        entry.loop_enabled
+    }
+
+    #[must_use]
+    pub fn loop_enabled(&self, bot: BotId, guild_id: u64) -> bool {
+        self.inner
+            .lock()
+            .expect("playback mutex envenenado")
+            .get(&Self::key(bot, guild_id))
+            .is_some_and(|g| g.loop_enabled)
+    }
+
+    pub fn toggle_autoplay(&self, bot: BotId, guild_id: u64) -> bool {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        entry.autoplay_enabled = !entry.autoplay_enabled;
+        entry.autoplay_enabled
+    }
+
+    #[must_use]
+    pub fn autoplay_enabled(&self, bot: BotId, guild_id: u64) -> bool {
+        self.inner
+            .lock()
+            .expect("playback mutex envenenado")
+            .get(&Self::key(bot, guild_id))
+            .is_some_and(|g| g.autoplay_enabled)
+    }
+
+    pub fn set_autoplay(&self, bot: BotId, guild_id: u64, on: bool) -> bool {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        entry.autoplay_enabled = on;
+        on
+    }
+
+    pub fn bass_db(&self, bot: BotId, guild_id: u64) -> f32 {
+        self.inner
+            .lock()
+            .expect("playback mutex envenenado")
+            .get(&Self::key(bot, guild_id))
+            .map(|g| g.bass_db)
+            .unwrap_or(0.0)
+    }
+
+    pub fn nightcore_rate(&self, bot: BotId, guild_id: u64) -> f32 {
+        let r = self
+            .inner
+            .lock()
+            .expect("playback mutex envenenado")
+            .get(&Self::key(bot, guild_id))
+            .map(|g| g.nightcore_rate)
+            .unwrap_or(1.0);
+        if r <= 0.0 {
+            1.0
+        } else {
+            r
+        }
+    }
+
+    pub fn set_bass_db(&self, bot: BotId, guild_id: u64, db: f32) -> f32 {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        entry.bass_db = db.max(0.0);
+        entry.bass_db
+    }
+
+    pub fn set_nightcore_rate(&self, bot: BotId, guild_id: u64, rate: f32) -> f32 {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        entry.nightcore_rate = if rate <= 0.0 { 1.0 } else { rate };
+        entry.nightcore_rate
+    }
+
+    pub fn push_recent(&self, bot: BotId, guild_id: u64, query: String) {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let entry = map.entry(Self::key(bot, guild_id)).or_default();
+        if query.is_empty() || entry.recent_queries.iter().any(|q| q == &query) {
+            return;
+        }
+        entry.recent_queries.push_back(query);
+        while entry.recent_queries.len() > 30 {
+            entry.recent_queries.pop_front();
+        }
+    }
+
+    #[must_use]
+    pub fn recent_queries(&self, bot: BotId, guild_id: u64) -> Vec<String> {
+        self.inner
+            .lock()
+            .expect("playback mutex envenenado")
+            .get(&Self::key(bot, guild_id))
+            .map(|g| g.recent_queries.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Foto da fila (para `!queue`).
@@ -136,6 +318,24 @@ impl PlaybackState {
         map.remove(&Self::key(bot, guild_id))
             .map(|g| g.queue.len())
             .unwrap_or(0)
+    }
+
+    /// Remove tudo após a faixa atual. Retorna quantas faixas foram removidas.
+    pub fn clear_upcoming(&self, bot: BotId, guild_id: u64) -> usize {
+        let mut map = self.inner.lock().expect("playback mutex envenenado");
+        let Some(entry) = map.get_mut(&Self::key(bot, guild_id)) else {
+            return 0;
+        };
+        if entry.queue.is_empty() {
+            return 0;
+        }
+        let removed = entry.queue.len().saturating_sub(1);
+        let current = entry.queue.pop_front();
+        entry.queue.clear();
+        if let Some(c) = current {
+            entry.queue.push_back(c);
+        }
+        removed
     }
 }
 
@@ -206,5 +406,19 @@ mod tests {
         // Resta a faixa 2.
         assert_eq!(s.snapshot(BotId::Myst1, 1).len(), 1);
         assert_eq!(s.snapshot(BotId::Myst1, 1)[0].query, "faixa2");
+    }
+
+    #[test]
+    fn queue_ops_remove_move_shuffle_loop() {
+        let s = PlaybackState::new();
+        for n in ["a", "b", "c", "d"] {
+            s.push(BotId::Myst1, 1, Track::pending(n, "u")).unwrap();
+        }
+        assert_eq!(s.remove_at(BotId::Myst1, 1, 2).unwrap().query, "c");
+        assert_eq!(s.move_next(BotId::Myst1, 1, 2, 1).unwrap(), "⏳ d");
+        assert!(s.shuffle_next(BotId::Myst1, 1));
+        assert!(!s.loop_enabled(BotId::Myst1, 1));
+        assert!(s.toggle_loop(BotId::Myst1, 1));
+        assert!(s.loop_enabled(BotId::Myst1, 1));
     }
 }

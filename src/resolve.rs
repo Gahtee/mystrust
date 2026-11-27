@@ -6,11 +6,13 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::state::Track;
@@ -18,13 +20,25 @@ use crate::state::Track;
 /// Timeout do `yt-dlp` (igual ao JS: 60 s).
 pub const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Semáforo global: UM yt-dlp por vez (Pi satura com challenge JS).
+pub fn resolve_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(1))
+}
+
+/// Caminho de cookies do yt-dlp: `YTDLP_COOKIES_PATH` ou `cookies.txt` se existir.
+#[must_use]
+pub fn ytdlp_cookies_path() -> Option<String> {
+    let p = std::env::var("YTDLP_COOKIES_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cookies.txt".to_string());
+    Path::new(&p).exists().then_some(p)
+}
+
 /// Monta os argumentos de metadado de faixa única. `query` pode ser URL ou
 /// texto (nesse caso vira `ytsearch1:termo`).
-///
-/// SEM `--sleep-requests` (é metadado unitário, não set/playlist — economiza
-/// ~4 s de sleeps forçados entre as 4 requisições de player API).
-/// `js_runtimes`: flags `--js-runtimes` prontas (ex. `deno:/abs/path`,
-/// `node`); o yt-dlp tenta na ordem e cai para o próximo se falhar.
 #[must_use]
 pub fn single_track_args(
     query: &str,
@@ -38,22 +52,17 @@ pub fn single_track_args(
         format!("ytsearch1:{query}")
     };
     let mut args: Vec<String> = Vec::with_capacity(24);
-    if let Some(cookies) = cookies_path {
-        args.push("--cookies".into());
-        args.push(cookies.into());
+    if let Some(cookies) = cookies_path.filter(|c| !c.trim().is_empty()) {
+        if Path::new(cookies).exists() {
+            args.push("--cookies".into());
+            args.push(cookies.into());
+        }
     }
+    // Metadado de faixa única: sem retries/sleep agressivos para evitar 60s+ em rede ruim.
     args.extend(
         [
-            "--retries",
-            "10",
-            "--fragment-retries",
-            "10",
-            "--retry-sleep",
-            "http:exp=1:10",
-            "--retry-sleep",
-            "fragment:exp=1:10",
             "--socket-timeout",
-            "30",
+            "15",
             "--no-playlist",
             "-f",
             "bestaudio[acodec=opus]/bestaudio/best",
@@ -68,7 +77,6 @@ pub fn single_track_args(
         args.push(rt.clone());
     }
     if js_runtimes.is_empty() {
-        // Segurança: nunca sem runtime (o challenge falharia de outro jeito).
         args.push("--js-runtimes".into());
         args.push("node".into());
     }
@@ -246,27 +254,35 @@ fn parse_duration(v: Option<&serde_json::Value>) -> Option<f64> {
     }
 }
 
+/// Normaliza alvo de stream para busca SoundCloud quando pedido.
+#[must_use]
+pub fn normalize_search_query(query: &str, soundcloud: bool) -> String {
+    let q = query.trim();
+    let is_url = q.starts_with("http://") || q.starts_with("https://");
+    if soundcloud && !is_url {
+        format!("scsearch1:{q}")
+    } else {
+        q.to_string()
+    }
+}
+
 /// Normaliza o JSON (desembrulha busca `ytsearch1:` que volta como playlist
 /// com 1 entry) em `Track` resolvida. Port de `normalizeMetadata` do JS.
 /// Faixa resolvida: metadados + alvo de stream (URL direta + headers).
+#[derive(Debug, Clone)]
 pub struct ResolvedTrack {
     pub track: Track,
     pub stream: Option<StreamTarget>,
 }
 
-fn normalize(mut data: YtDlpMeta, query: &str, requested_by: &str) -> Result<ResolvedTrack> {
-    if data.kind.as_deref() == Some("playlist") {
-        if let Some(entries) = data.entries.take() {
-            let first = entries
-                .into_iter()
-                .find(|e| e.webpage_url.is_some() || e.id.is_some() || e.url.is_some())
-                .context(format!("Não encontrei resultado para: {query}"))?;
-            data = first;
-        }
-    }
-    let page_url = resolve_page_url(&data, query).context(format!(
-        "Não foi possível extrair uma URL válida para: {query}"
-    ))?;
+#[derive(Debug, Clone)]
+pub struct PlaylistMeta {
+    pub title: String,
+    pub tracks: Vec<Track>,
+}
+
+fn normalize_entry(data: YtDlpMeta, query: &str, requested_by: &str) -> Option<ResolvedTrack> {
+    let page_url = resolve_page_url(&data, query)?;
     let duration = parse_duration(data.duration.as_ref()).filter(|d| d.is_finite());
     let is_opus = data.acodec.as_deref().map(|c| c.trim() == "opus");
     let thumbnail = pick_thumbnail(&data);
@@ -276,7 +292,7 @@ fn normalize(mut data: YtDlpMeta, query: &str, requested_by: &str) -> Result<Res
         .uploader
         .or(data.channel)
         .unwrap_or_else(|| "Desconhecido".into());
-    Ok(ResolvedTrack {
+    Some(ResolvedTrack {
         track: Track {
             title,
             url: page_url,
@@ -289,6 +305,21 @@ fn normalize(mut data: YtDlpMeta, query: &str, requested_by: &str) -> Result<Res
         },
         stream,
     })
+}
+
+fn normalize(mut data: YtDlpMeta, query: &str, requested_by: &str) -> Result<ResolvedTrack> {
+    if data.kind.as_deref() == Some("playlist") {
+        if let Some(entries) = data.entries.take() {
+            let first = entries
+                .into_iter()
+                .find(|e| e.webpage_url.is_some() || e.id.is_some() || e.url.is_some())
+                .context(format!("Não encontrei resultado para: {query}"))?;
+            data = first;
+        }
+    }
+    normalize_entry(data, query, requested_by).context(format!(
+        "Não foi possível extrair uma URL válida para: {query}"
+    ))
 }
 
 /// Traduz o stderr do `yt-dlp` em erro PT-BR (port de `friendlyExtractionError`).
@@ -334,22 +365,104 @@ fn regex_geo(s: &str) -> bool {
             && (s.to_lowercase().contains("restrict") || s.to_lowercase().contains("block"))
 }
 
-/// Resolve UMA faixa (URL ou busca `ytsearch1:`). UMA chamada de `yt-dlp`,
-/// sem cache (Fase 2). Retorna metadados + alvo de stream.
-pub async fn resolve_track(query: &str, requested_by: &str) -> Result<ResolvedTrack> {
+fn playlist_args(
+    target: &str,
+    limit: usize,
+    cookies_path: Option<&str>,
+    js_runtimes: &[String],
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(c) = cookies_path {
+        if !c.is_empty() && Path::new(c).exists() {
+            args.push("--cookies".into());
+            args.push(c.into());
+        }
+    }
+    for rt in js_runtimes {
+        args.push("--js-runtimes".into());
+        args.push(rt.clone());
+    }
+    args.extend([
+        "--flat-playlist".into(),
+        "--playlist-end".into(),
+        limit.to_string(),
+        "--dump-single-json".into(),
+        "--no-warnings".into(),
+        target.into(),
+    ]);
+    args
+}
+
+pub async fn resolve_playlist(
+    query: &str,
+    limit: usize,
+    requested_by: &str,
+) -> Result<PlaylistMeta> {
     let query = query.trim();
     anyhow::ensure!(!query.is_empty(), "query vazia");
-    let cookies = Path::new("cookies.txt");
-    let cookies_path = cookies.exists().then_some("cookies.txt");
-    let runtimes = js_runtimes();
-    if !deno_available() {
-        warn!("DENO_PATH ausente ou inválido — usando node (mais lento no challenge)");
+    let _permit = tokio::time::timeout(YTDLP_TIMEOUT, resolve_semaphore().acquire())
+        .await
+        .context("fila de resolução cheia (timeout de espera)")?
+        .map_err(|e| anyhow::anyhow!("semáforo de resolução: {e}"))?;
+    let cookies = ytdlp_cookies_path();
+    let args = playlist_args(query, limit.max(1), cookies.as_deref(), &js_runtimes());
+    let out = run_ytdlp(&args, Duration::from_secs(45)).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("{}", friendly_error(&stderr, query));
     }
-    let args = single_track_args(query, cookies_path, &runtimes);
-    let t0 = std::time::Instant::now();
-    let out = tokio::time::timeout(YTDLP_TIMEOUT, async {
+    let data: YtDlpMeta = serde_json::from_slice(&out.stdout).context("JSON inválido do yt-dlp")?;
+    let title = data.title.clone().unwrap_or_else(|| "Playlist".into());
+    let tracks = data
+        .entries
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| normalize_entry(e, query, requested_by).map(|r| r.track))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        !tracks.is_empty(),
+        "Não encontrei faixas válidas para: {query}"
+    );
+    Ok(PlaylistMeta { title, tracks })
+}
+
+pub async fn resolve_related(seed: &Track, requested_by: &str) -> Result<Vec<Track>> {
+    // Rádio do YouTube: watch?v=<id>&list=RD<id>. Flat playlist, sem resolver cada item.
+    let yt_id = crate::format::extract_youtube_id(&seed.url)
+        .or_else(|| crate::format::extract_youtube_id(&seed.query));
+    let target = if let Some(id) = yt_id.as_deref() {
+        format!("https://www.youtube.com/watch?v={id}&list=RD{id}")
+    } else if !seed.title.is_empty() && !seed.title.starts_with("⏳") {
+        format!("ytsearch5:{} song", seed.title)
+    } else {
+        anyhow::bail!("sem seed para autoplay");
+    };
+    let meta = resolve_playlist(&target, 10, requested_by).await?;
+    let seed_id = yt_id.unwrap_or_default();
+    let mut out = Vec::new();
+    for mut t in meta.tracks {
+        let tid = crate::format::extract_youtube_id(&t.url).unwrap_or_default();
+        if !seed_id.is_empty() && tid == seed_id {
+            continue;
+        }
+        if t.url.is_empty() || t.title.is_empty() {
+            continue;
+        }
+        t.requested_by.clear(); // autoplay
+        t.query = t.url.clone();
+        out.push(t);
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "autoplay sem relacionadas");
+    Ok(out)
+}
+
+async fn run_ytdlp(args: &[String], timeout: Duration) -> Result<std::process::Output> {
+    tokio::time::timeout(timeout, async {
         Command::new("yt-dlp")
-            .args(&args)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -357,20 +470,46 @@ pub async fn resolve_track(query: &str, requested_by: &str) -> Result<ResolvedTr
             .await
     })
     .await
-    .context("yt-dlp estourou o timeout de 60 s")?
-    .context("falha ao executar yt-dlp")?;
-    info!("[perf] yt-dlp terminado em {:?}", t0.elapsed());
+    .context(format!(
+        "yt-dlp estourou o timeout de {}s",
+        timeout.as_secs()
+    ))?
+    .context("falha ao executar yt-dlp")
+}
+
+/// Resolve UMA faixa (URL ou busca `ytsearch1:`). UMA chamada de `yt-dlp`,
+/// sem cache (Fase 2). Retorna metadados + alvo de stream.
+pub async fn resolve_track(query: &str, requested_by: &str) -> Result<ResolvedTrack> {
+    let query = query.trim();
+    anyhow::ensure!(!query.is_empty(), "query vazia");
+    let _permit = tokio::time::timeout(YTDLP_TIMEOUT, resolve_semaphore().acquire())
+        .await
+        .context("fila de resolução cheia (timeout de espera)")?
+        .map_err(|e| anyhow::anyhow!("semáforo de resolução: {e}"))?;
+    let cookies = ytdlp_cookies_path();
+    let runtimes = js_runtimes();
+    if !deno_available() {
+        warn!("DENO_PATH ausente ou inválido — usando node (mais lento no challenge)");
+    }
+    let args = single_track_args(query, cookies.as_deref(), &runtimes);
+    let t0 = std::time::Instant::now();
+    let out = run_ytdlp(&args, YTDLP_TIMEOUT).await?;
+    info!("[perf] yt-dlp terminou em {:?}", t0.elapsed());
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = friendly_error(&stderr, query);
-        warn!("yt-dlp falhou para {query:?}: {stderr:.200}");
+        warn!("yt-dlp falhou para {query:?}: {:.200}", stderr);
         anyhow::bail!("{msg}");
     }
     let data: YtDlpMeta = serde_json::from_slice(&out.stdout).context(format!(
         "Falha ao buscar \"{query}\": resposta inválida do extrator."
     ))?;
-    normalize(data, query, requested_by)
+    let resolved = normalize(data, query, requested_by)?;
+    if resolved.stream.is_none() && resolved.track.url.starts_with("http") {
+        warn!("sem URL direta de stream para {query}");
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -458,5 +597,12 @@ mod tests {
         assert!(friendly_error("ERROR: not available in your country", "q").starts_with("🌍"));
         let generic = friendly_error("ERROR: Something broke badly", "q");
         assert!(generic.contains("\"q\"") && generic.contains("Something broke badly"));
+    }
+
+    #[test]
+    fn normalize_search_query_sc() {
+        assert_eq!(normalize_search_query("lofi", true), "scsearch1:lofi");
+        assert_eq!(normalize_search_query("https://x", true), "https://x");
+        assert_eq!(normalize_search_query("lofi", false), "lofi");
     }
 }

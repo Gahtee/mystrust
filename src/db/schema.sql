@@ -1,6 +1,5 @@
--- MystMusic — schema SQLite (Fase 0).
+-- MystMusic — schema SQLite.
 -- Mesmas tabelas do bot JS (db/play_logs.sql + db/playlist.sql), com índices.
--- Playlists "Curtidas" do banco antigo: tratadas como comuns (renomeáveis/excluíveis).
 
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;

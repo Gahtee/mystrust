@@ -16,7 +16,7 @@
 
 use std::io::{Read, Result as IoResult, Seek, SeekFrom};
 use std::process::{Child, ChildStdout, Command as StdCommand, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,11 +24,96 @@ use anyhow::{Context, Result};
 use symphonia::core::io::MediaSource;
 use tracing::{info, warn};
 
-/// Ganhos lidos por atômicos (Fase 3 pluga DSP real aqui; Fase 1 = pass-through).
+/// Filtros de áudio aplicados via ffmpeg (restart ao mudar). Bass é aplicado em PCM ao vivo.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioFx {
+    pub nightcore_rate: f32,
+}
+
+impl AudioFx {
+    #[must_use]
+    pub fn from_state(nightcore_rate: f32) -> Self {
+        let nc = if nightcore_rate > 0.0 {
+            nightcore_rate
+        } else {
+            1.0
+        };
+        Self {
+            nightcore_rate: nc.clamp(0.5, 3.0),
+        }
+    }
+
+    #[must_use]
+    pub fn ffmpeg_af(&self) -> Option<String> {
+        if (self.nightcore_rate - 1.0).abs() <= 0.001 {
+            return None;
+        }
+        let r = self.nightcore_rate;
+        let mut tempo = r;
+        let mut chain = vec![format!("asetrate=48000*{r:.5}")];
+        while tempo > 2.0 {
+            chain.push("atempo=2.0".into());
+            tempo /= 2.0;
+        }
+        while tempo < 0.5 {
+            chain.push("atempo=0.5".into());
+            tempo /= 0.5;
+        }
+        if (tempo - 1.0).abs() > 0.001 {
+            chain.push(format!("atempo={tempo:.5}"));
+        }
+        chain.push("aresample=48000".into());
+        Some(chain.join(","))
+    }
+}
+
+// 1 - exp(-2*pi*110/48000), lowpass para bass boost.
+const BASS_ALPHA: f32 = 0.0142963;
+
+#[derive(Debug)]
+struct BassFilter {
+    db_milli: i32,
+    boost: f32,
+    lp: [f32; 2],
+}
+
+impl BassFilter {
+    fn new() -> Self {
+        Self {
+            db_milli: 0,
+            boost: 0.0,
+            lp: [0.0; 2],
+        }
+    }
+
+    fn update(&mut self, db_milli: i32) {
+        if db_milli == self.db_milli {
+            return;
+        }
+        self.db_milli = db_milli;
+        self.boost = if db_milli <= 0 {
+            0.0
+        } else {
+            10f32.powf(db_milli as f32 / 1000.0 / 20.0) - 1.0
+        };
+    }
+
+    #[inline]
+    fn apply(&mut self, s: f32, ch: usize) -> f32 {
+        self.lp[ch] += BASS_ALPHA * (s - self.lp[ch]);
+        if self.boost == 0.0 {
+            s
+        } else {
+            s + self.boost * self.lp[ch]
+        }
+    }
+}
+
+/// Ganhos/filtros ao vivo lidos por atômicos.
 #[derive(Debug, Default)]
 pub struct LiveGains {
-    /// 1000 = 1.0. Aplicado por amostra, sem restart.
     pub music_gain_milli: AtomicU32,
+    pub bass_db_milli: AtomicI32,
 }
 
 impl LiveGains {
@@ -36,10 +121,15 @@ impl LiveGains {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             music_gain_milli: AtomicU32::new(1000),
+            bass_db_milli: AtomicI32::new(0),
         })
     }
 
-    /// Aplica o ganho a uma amostra `i16` (pass-through quando 1000).
+    pub fn set_bass_db(&self, db: f32) {
+        let milli = (db.max(0.0) * 1000.0) as i32;
+        self.bass_db_milli.store(milli, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn apply(&self, sample: i16) -> i16 {
         let g = self.music_gain_milli.load(Ordering::Relaxed);
@@ -183,7 +273,12 @@ async fn kill_and_reap(name: &str, mut child: Child) {
 /// `headers`: linha(s) `http_headers` do `yt-dlp -j` (ex. `User-Agent: ...`),
 /// passadas como `-headers` para o ffmpeg não tomar 403.
 #[must_use]
-pub fn ffmpeg_args(url: &str, headers: Option<&str>) -> Vec<String> {
+pub fn ffmpeg_args(
+    url: &str,
+    headers: Option<&str>,
+    seek_secs: u64,
+    af: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -202,12 +297,20 @@ pub fn ffmpeg_args(url: &str, headers: Option<&str>) -> Vec<String> {
             args.push(h.into());
         }
     }
+    if seek_secs > 0 {
+        args.push("-ss".into());
+        args.push(seek_secs.to_string());
+    }
+    args.push("-i".into());
+    args.push(url.into());
+    if let Some(filter) = af.filter(|s| !s.trim().is_empty()) {
+        args.push("-af".into());
+        args.push(filter.into());
+    }
     args.extend(
-        [
-            "-i", url, "-f", "s16le", "-ar", "48000", "-ac", "2", "-vn", "pipe:1",
-        ]
-        .iter()
-        .map(ToString::to_string),
+        ["-f", "s16le", "-ar", "48000", "-ac", "2", "-vn", "pipe:1"]
+            .iter()
+            .map(|s| (*s).to_string()),
     );
     args
 }
@@ -217,8 +320,13 @@ pub fn ffmpeg_args(url: &str, headers: Option<&str>) -> Vec<String> {
 ///
 /// Retorna `(stdout, Child)` — o chamador guarda o `Child` no `ChildGuard` e
 /// entrega o `stdout` ao `AudioSource`.
-pub fn spawn_ffmpeg(url: &str, headers: Option<&str>) -> Result<(ChildStdout, Child)> {
-    let args = ffmpeg_args(url, headers);
+pub fn spawn_ffmpeg(
+    url: &str,
+    headers: Option<&str>,
+    seek_secs: u64,
+    af: Option<&str>,
+) -> Result<(ChildStdout, Child)> {
+    let args = ffmpeg_args(url, headers, seek_secs, af);
     let mut child = StdCommand::new("ffmpeg")
         .args(&args)
         .stdin(Stdio::null())
@@ -233,28 +341,38 @@ pub fn spawn_ffmpeg(url: &str, headers: Option<&str>) -> Result<(ChildStdout, Ch
 
 /// Fallback: `yt-dlp -o - <url> | ffmpeg -i pipe:0 …`. Usado UMA vez quando o
 /// ffmpeg falha com 403 abrindo a URL direta.
-pub fn spawn_fallback(url: &str) -> Result<(Child, ChildStdout, Child)> {
+pub fn spawn_fallback(
+    url: &str,
+    seek_secs: u64,
+    af: Option<&str>,
+) -> Result<(Child, ChildStdout, Child)> {
+    let mut yt_args: Vec<String> = Vec::new();
+    if let Some(c) = crate::resolve::ytdlp_cookies_path() {
+        yt_args.push("--cookies".into());
+        yt_args.push(c);
+    }
+    yt_args.extend([
+        "--retries".into(),
+        "10".into(),
+        "--fragment-retries".into(),
+        "10".into(),
+        "--retry-sleep".into(),
+        "http:exp=1:10".into(),
+        "--socket-timeout".into(),
+        "30".into(),
+        "-f".into(),
+        "bestaudio[acodec=opus]/bestaudio/best".into(),
+        "--js-runtimes".into(),
+        "node".into(),
+        "-o".into(),
+        "-".into(),
+        "--no-playlist".into(),
+        "--quiet".into(),
+        "--no-warnings".into(),
+        url.into(),
+    ]);
     let mut yt = StdCommand::new("yt-dlp")
-        .args([
-            "--retries",
-            "10",
-            "--fragment-retries",
-            "10",
-            "--retry-sleep",
-            "http:exp=1:10",
-            "--socket-timeout",
-            "30",
-            "-f",
-            "bestaudio[acodec=opus]/bestaudio/best",
-            "--js-runtimes",
-            "node",
-            "-o",
-            "-",
-            "--no-playlist",
-            "--quiet",
-            "--no-warnings",
-            url,
-        ])
+        .args(&yt_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -263,23 +381,29 @@ pub fn spawn_fallback(url: &str) -> Result<(Child, ChildStdout, Child)> {
     let yt_stdout = yt.stdout.take().context("yt-dlp sem stdout")?;
     drain_stderr(yt.stderr.take(), "yt-dlp-fallback");
 
+    let mut ff_args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-nostdin".into(),
+    ];
+    if seek_secs > 0 {
+        ff_args.push("-ss".into());
+        ff_args.push(seek_secs.to_string());
+    }
+    ff_args.push("-i".into());
+    ff_args.push("pipe:0".into());
+    if let Some(filter) = af.filter(|s| !s.trim().is_empty()) {
+        ff_args.push("-af".into());
+        ff_args.push(filter.into());
+    }
+    ff_args.extend(
+        ["-f", "s16le", "-ar", "48000", "-ac", "2", "-vn", "pipe:1"]
+            .iter()
+            .map(|s| (*s).to_string()),
+    );
     let mut ff = StdCommand::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-nostdin",
-            "-i",
-            "pipe:0",
-            "-f",
-            "s16le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-vn",
-            "pipe:1",
-        ])
+        .args(&ff_args)
         .stdin(yt_stdout)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -320,15 +444,12 @@ fn drain_stderr(stderr: Option<std::process::ChildStderr>, name: &'static str) {
 }
 
 /// Leitor PCM: consome o stdout do ffmpeg (bytes `s16le` intercalados),
-/// aplica o ganho atômico e entrega `f32` para o `RawAdapter`.
-///
-/// O stdout vive num `Mutex` porque o `Input` do songbird exige
-/// `Send + Sync`; o `read` só é chamado pela thread do mixer (nunca
-/// concorrente na prática).
+/// aplica ganho/bass ao vivo e entrega `f32` para o `RawAdapter`.
 pub struct AudioSource {
     stdout: Mutex<Option<ChildStdout>>,
     gains: Arc<LiveGains>,
     pending: Vec<u8>,
+    bass: BassFilter,
 }
 
 impl AudioSource {
@@ -338,30 +459,28 @@ impl AudioSource {
             stdout: Mutex::new(Some(stdout)),
             gains,
             pending: Vec::new(),
+            bass: BassFilter::new(),
         }
     }
 }
 
 impl Read for AudioSource {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        // `RawAdapter` pede `f32` (4 bytes/amostra). Uma amostra s16le = 2
-        // bytes → cada 8 bytes de saída consomem 4 bytes do pipe.
         let frames = buf.len() / 8;
         if frames == 0 {
             return Ok(0);
         }
         let need = frames * 4;
+        self.bass
+            .update(self.gains.bass_db_milli.load(Ordering::Relaxed));
         {
             let mut guard = self.stdout.lock().expect("audio stdout mutex envenenado");
             while self.pending.len() < need {
                 let Some(out) = guard.as_mut() else { break };
-                // `read` bloqueante: estamos na thread síncrona do mixer
-                // (não no runtime tokio) — mesmo padrão do `child.rs` do
-                // songbird. Lê em chunks de 8 KB até encher o pedido.
                 let mut chunk = [0u8; 8192];
                 match out.read(&mut chunk) {
                     Ok(0) => {
-                        *guard = None; // EOF: ffmpeg terminou.
+                        *guard = None;
                         break;
                     }
                     Ok(n) => self.pending.extend_from_slice(&chunk[..n]),
@@ -371,21 +490,22 @@ impl Read for AudioSource {
         }
         let available = self.pending.len() / 4;
         if available == 0 {
-            return Ok(0); // EOF real → symphonia encerra a faixa.
+            return Ok(0);
         }
         let use_frames = available.min(frames);
         for i in 0..use_frames {
-            let l = self.gains.apply(i16::from_le_bytes([
+            let mut l = f32::from(self.gains.apply(i16::from_le_bytes([
                 self.pending[i * 4],
                 self.pending[i * 4 + 1],
-            ]));
-            let r = self.gains.apply(i16::from_le_bytes([
+            ])));
+            let mut r = f32::from(self.gains.apply(i16::from_le_bytes([
                 self.pending[i * 4 + 2],
                 self.pending[i * 4 + 3],
-            ]));
-            // s16 → f32 normalizado.
-            buf[i * 8..i * 8 + 4].copy_from_slice(&(f32::from(l) / 32768.0).to_le_bytes());
-            buf[i * 8 + 4..i * 8 + 8].copy_from_slice(&(f32::from(r) / 32768.0).to_le_bytes());
+            ])));
+            l = self.bass.apply(l, 0);
+            r = self.bass.apply(r, 1);
+            buf[i * 8..i * 8 + 4].copy_from_slice(&(l / 32768.0).to_le_bytes());
+            buf[i * 8 + 4..i * 8 + 8].copy_from_slice(&(r / 32768.0).to_le_bytes());
         }
         self.pending.drain(..use_frames * 4);
         Ok(use_frames * 8)
@@ -424,7 +544,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_args_have_reconnect_and_format() {
-        let a = ffmpeg_args("https://x/y", None);
+        let a = ffmpeg_args("https://x/y", None, 0, None);
         assert!(a.contains(&"-reconnect".to_string()));
         assert!(a.contains(&"-nostdin".to_string()));
         assert!(a.windows(2).any(|w| w == ["-f", "s16le"]));
@@ -433,9 +553,11 @@ mod tests {
         assert!(!a.iter().any(|x| x == "-headers"));
         assert_eq!(a.last().unwrap(), "pipe:1");
 
-        let with_h = ffmpeg_args("https://x/y", Some("User-Agent: test\r\n"));
+        let with_h = ffmpeg_args("https://x/y", Some("User-Agent: test\r\n"), 42, None);
         let hi = with_h.iter().position(|x| x == "-headers").unwrap();
         assert_eq!(with_h[hi + 1], "User-Agent: test\r\n");
+        let ss = with_h.iter().position(|x| x == "-ss").unwrap();
+        assert_eq!(with_h[ss + 1], "42");
     }
 
     #[test]

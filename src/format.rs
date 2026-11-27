@@ -98,6 +98,7 @@ pub fn format_fx(value: f64) -> String {
 /// Limites/constantes partilhados da fila.
 pub const MAX_QUEUE: usize = 500;
 pub const PLAYLIST_FETCH_MAX: usize = 500;
+pub const YOUTUBE_PLAYLIST_FETCH_MAX: usize = 100;
 pub const RADIO_FETCH_MAX: usize = 50;
 
 /// Retorna o valor bruto do parâmetro `list=` de uma URL (preserva case —
@@ -122,6 +123,56 @@ pub fn get_list_param(url: &str) -> Option<String> {
 #[must_use]
 pub fn is_radio_url(url: &str) -> bool {
     get_list_param(url).is_some_and(|list| list.starts_with("RD"))
+}
+
+/// Playlist/rádio do YouTube (conta no limite de 100 do YouTube).
+#[must_use]
+pub fn is_youtube_collection_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    let yt =
+        u.contains("youtube.com/") || u.contains("youtu.be/") || u.contains("music.youtube.com/");
+    yt && (is_radio_url(url) || get_list_param(url).is_some())
+}
+
+#[must_use]
+pub fn extract_youtube_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    // youtu.be/<id>
+    if let Some(i) = url.find("youtu.be/") {
+        let id = url[i + 9..]
+            .split(['?', '&', '/', '#'])
+            .next()
+            .unwrap_or("");
+        if id.len() >= 8 {
+            return Some(id.to_string());
+        }
+    }
+    // /shorts/<id> or /embed/<id>
+    for pat in ["/shorts/", "/embed/"] {
+        if let Some(i) = url.find(pat) {
+            let id = url[i + pat.len()..]
+                .split(['?', '&', '/', '#'])
+                .next()
+                .unwrap_or("");
+            if id.len() >= 8 {
+                return Some(id.to_string());
+            }
+        }
+    }
+    // v=<id>
+    if let Some(i) = url.find("v=") {
+        let id = url[i + 2..]
+            .split(['?', '&', '/', '#'])
+            .next()
+            .unwrap_or("");
+        if id.len() >= 8 {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

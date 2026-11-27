@@ -5,5 +5,8 @@ pub mod discord;
 pub mod format;
 pub mod player;
 pub mod resolve;
+pub mod slash;
+pub mod spotify;
 pub mod state;
+pub mod ui;
 pub mod voice;
