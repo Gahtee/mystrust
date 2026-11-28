@@ -24,9 +24,19 @@ Ainda não portado do JS (exceto SFX de entrada, fora de escopo): mixer overlay/
 
 ## Configuração
 
+Cada instância tem seu próprio arquivo `.env.<id>`. Copie o exemplo (tira o
+`.example`) e preencha:
+
 ```sh
-cp .env.example .env        # myst1 (PREFIX=!)
-# myst2: cp .env.myst2.example .env.myst2  (+ DOTENV_FILE=.env.myst2 MYST_ID=myst2)
+cp .env.myst1.example .env.myst1   # myst1 (PREFIX=!)
+cp .env.myst2.example .env.myst2   # myst2 (PREFIX=.)
+```
+
+Rode apontando o arquivo e o id da instância:
+
+```sh
+DOTENV_FILE=.env.myst1 MYST_ID=myst1 cargo run
+DOTENV_FILE=.env.myst2 MYST_ID=myst2 cargo run
 ```
 
 Nunca commite `.env*` com valores (só os `.example` vão ao git).
@@ -38,6 +48,16 @@ Variáveis relevantes:
 - `YTDLP_COOKIES_PATH`: cookies Netscape para yt-dlp (opcional; fallback `cookies.txt` se existir).
 - `SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`: opcionais; habilitam Spotify API oficial com paginação completa de playlist/álbum.
 - `ENABLE_SLASH`: reservado (deploy/controlado via CLI por enquanto).
+
+### Mais de 2 instâncias
+
+O código hoje conhece só `myst1` e `myst2` (`enum BotId` em `src/config.rs`;
+`bot_id_from_env()` em `src/discord.rs` só reconhece `"myst2"`). Para um 3º bot:
+
+1. Adicione a variante ao `enum BotId` (e a `name()`/`expected_prefix()`).
+2. Estenda `bot_id_from_env()` para reconhecer o novo `MYST_ID`.
+3. Copie `.env.myst2.example` para `.env.myst3.example`, ajuste e gere `.env.myst3`.
+4. Rode com `DOTENV_FILE=.env.myst3 MYST_ID=myst3` (systemd: `mystmusic@myst3`).
 
 ## Atualizar yt-dlp (Raspberry Pi 4, Ubuntu 24.04)
 
@@ -65,11 +85,11 @@ YTDLP="${YTDLP:-$HOME/.local/bin/yt-dlp}"
 Deploy (registra nas `GUILDS` do `.env`, atualiza na hora; limpa globais para evitar duplicação):
 
 ```sh
-DOTENV_FILE=.env MYST_ID=myst1 cargo run -- deploy-slash
+DOTENV_FILE=.env.myst1 MYST_ID=myst1 cargo run -- deploy-slash
 # release:
 ./target/release/mystmusic deploy-slash
 # ou script:
-./scripts/deploy-slash.sh
+DOTENV_FILE=.env.myst1 MYST_ID=myst1 ./scripts/deploy-slash.sh
 ```
 
 Limpar: `cargo run -- clear-slash`.
@@ -77,7 +97,7 @@ Limpar: `cargo run -- clear-slash`.
 Deploy completo (build release + deploy slash + restart systemd se instalado):
 
 ```sh
-DOTENV_FILE=.env MYST_ID=myst1 SERVICE=mystmusic@myst1 ./scripts/deploy.sh
+DOTENV_FILE=.env.myst1 MYST_ID=myst1 SERVICE=mystmusic@myst1 ./scripts/deploy.sh
 ```
 
 Instalar unit systemd:

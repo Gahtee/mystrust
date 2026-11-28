@@ -1,7 +1,7 @@
 //! Configuração por instância via `.env`.
 //!
-//! Só nomes de variáveis vivem no repositório ([`.env.example`](../../.env.example)).
-//! Valores (tokens, IDs) ficam no `.env` local, fora do git.
+//! Só nomes de variáveis vivem no repositório (`.env.myst1.example`,
+//! `.env.myst2.example`). Valores (tokens, IDs) ficam no `.env.<id>` local, fora do git.
 
 use std::env;
 
