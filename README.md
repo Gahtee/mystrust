@@ -1,30 +1,73 @@
-# MystMusic (Rust)
+# MystMusic
 
-Bot de música para Discord em Rust. Um processo por instância
-(`myst1` com `!`, `myst2` com `.`), estado por (bot, servidor).
+Bot de música para Discord escrito em Rust. Cada processo atende **uma**
+instância (`myst1` com prefixo `!`, `myst2` com `.`), e o estado é isolado por
+`(bot, servidor)`.
 
-## Estado atual
+- **Stack:** [serenity](https://github.com/serenity-rs/serenity) (gateway/HTTP),
+  [songbird](https://github.com/serenity-rs/songbird) (voz), `rusqlite` (SQLite
+  embutido), `yt-dlp` + `ffmpeg` (resolução e áudio).
+- **Runtime:** um processo por instância; o systemd sobe um serviço por `.env`.
 
-Implementado (MVP de reprodução + utilitários de baixo custo):
+## Como funciona
 
-- Prefixo por instância, `ping`, `help`.
-- Reprodução: `play`/`p`, `playsc` (SoundCloud search), `playnow`/`pn`, `skip`, `stop`, `pause`, `resume`, `restart`, `seek`, `queue`, `np`.
-- Fila: `remove`, `move`, `shuffle`, `loop`.
-- Histórico: `history` (lê `play_logs` no SQLite; play start/fail são registrados).
-- Voz: join com checagem de permissão/lotação, timeout+retry, autoleave canal vazio, shutdown limpo SIGINT/SIGTERM.
-- Áudio: yt-dlp resolve metadado+URL direta; ffmpeg→PCM s16le 48k→songbird. Semáforo 1 yt-dlp/processo. Fallback 403 via `yt-dlp -o - | ffmpeg`. Cookies opcionais via `YTDLP_COOKIES_PATH` (ou `cookies.txt`).
-- SQLite com schema compatível (`play_logs`, `playlists`, `playlist_tracks`) e índices.
-- Slash: deploy/clear por guild; comandos base + `autoplay` + `playlist/playlists`.
-- Painel com botões incluindo autoplay; playlists estilo JS sem curtidas; autoplay por Mix/relacionadas YouTube com anti-repetição.
-- Spotify: track/album/playlist/artist/show. Com `SPOTIFY_CLIENT_ID/SECRET` usa API oficial e pagina playlist inteira; sem credenciais usa embed e avisa limite ~100.
-- Bass ao vivo (sem reiniciar faixa) e nightcore por restart ffmpeg; histórico paginado com botões/goto modal; goto modal em fila/playlists.
-- Paridade de comandos/UX (parcial): aliases comuns (`fs`, `dc`, `nowplaying`, `playnext`), `/clear` e `!clear` para limpar fila futura, mensagens claras para `back/volume` ainda não portados.
+Fluxo de uma reprodução:
 
-Ainda não portado do JS (exceto SFX de entrada, fora de escopo): mixer overlay/SFX, prefetch/reconexão avançada de paridade, `back/previous`, `volume` global, e demais paridades menores de UX/comportamento.
+```
+Discord (gateway) → discord.rs → player.rs (motor) → state.rs (fila em memória)
+                                   │
+                     resolve.rs → yt-dlp (metadados + URL direta)
+                                   │
+                     audio/source.rs → ffmpeg → songbird → voice.rs
+                                   │   (PCM s16le 48 kHz)
+                              ui.rs (embed/painel, editado no lugar)
+
+Persistência: db/mod.rs (SQLite: play_logs, playlists, playlist_tracks)
+```
+
+**Pipeline de áudio:** `yt-dlp` resolve metadados + URL direta → `ffmpeg`
+(aplica filtros de bass/nightcore quando ativos) → PCM s16le 48 kHz estéreo →
+`RawAdapter` do songbird. Há um semáforo de **1 `yt-dlp` por processo** (o
+challenge do YouTube satura a CPU). Se o `ffmpeg` abrir a URL e receber 403, há
+fallback `yt-dlp -o - | ffmpeg`.
+
+**Painel:** um único embed "Tocando Agora" por guild, **editado no lugar** a cada
+troca de faixa (não duplicado), com botões e um ticker de progresso a cada 15 s.
+
+## Mapa de módulos
+
+| Módulo | Responsabilidade |
+| --- | --- |
+| `config` | `BotId` (enum `Myst1`/`Myst2`) e `BotConfig` carregado do `.env`. |
+| `discord` | Gateway, roteamento de comandos de texto e botões, `run_client`. |
+| `slash` | Definição/deploy/dispatch dos slash commands. |
+| `player` | Motor de reprodução: fila, geração, `LivePlayback`, painel, autoplay. |
+| `state` | Fila em memória por `(bot, guild)` + histórico recente. |
+| `resolve` | Chama `yt-dlp` (com semáforo/timeout) e normaliza queries. |
+| `audio` | `spawn_ffmpeg`/`spawn_fallback`, `ChildGuard`, `LiveGains`, `AudioFx`. |
+| `voice` | Join/leave com checagem de permissão, timeout e retry. |
+| `db` | SQLite (`schema.sql`): `play_logs`, `playlists`, `playlist_tracks`. |
+| `spotify` | Integração opcional com a Web API do Spotify. |
+| `ui` | Embeds e componentes (painel, filas, playlists, histórico). |
+| `format` | Formatação de tempo, barra de progresso e parsing de `seek`. |
+
+## Pré-requisitos
+
+- Rust **1.83+** (edition 2021).
+- `yt-dlp` e `ffmpeg` no `PATH`.
+- **deno** recomendado (solver JS do `yt-dlp`; `node` é a reserva automática):
+
+  ```sh
+  curl -fsSL https://deno.land/install.sh | DENO_INSTALL="$HOME/.deno" sh
+  # no .env: DENO_PATH=$HOME/.deno/bin/deno
+  ```
+
+- Bibliotecas de sistema para compilar: `build-essential cmake pkg-config
+  libopus-dev libsqlite3-dev`.
 
 ## Configuração
 
-Cada instância tem seu próprio arquivo `.env.<id>`. Copie o exemplo (tira o
+Cada instância tem seu próprio arquivo `.env.<id>`. Copie o exemplo (que tira o
 `.example`) e preencha:
 
 ```sh
@@ -32,107 +75,119 @@ cp .env.myst1.example .env.myst1   # myst1 (PREFIX=!)
 cp .env.myst2.example .env.myst2   # myst2 (PREFIX=.)
 ```
 
-Rode apontando o arquivo e o id da instância:
+| Variável | Obrigatória | Descrição |
+| --- | --- | --- |
+| `TOKEN` | sim | Token do bot (Developer Portal → Bot). |
+| `CLIENT` | sim | Application (client) ID numérico. |
+| `MYST_ID` | sim | Instância (`myst1`/`myst2`). |
+| `PREFIX` | sim | Prefixo de texto (1 caractere). |
+| `ENABLE_SLASH` | não | `1` registra slash commands; `0`/off desliga. |
+| `GUILDS` | não | IDs de guilds de teste (vírgula) p/ deploy de slash. |
+| `OWNER_IDS` | não | IDs dos donos (SFX, `botmorreu`), separados por vírgula. |
+| `DATABASE_PATH` | não | Caminho do SQLite (padrão `db/mystmusic.db`). |
+| `RUST_LOG` | não | `EnvFilter` de log. |
+| `DENO_PATH` | não | Caminho absoluto do deno. |
+| `YTDLP_COOKIES_PATH` | não | Cookies Netscape; fallback `cookies.txt`. |
+| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | não | Habilitam a API oficial (paginação completa). |
 
-```sh
-DOTENV_FILE=.env.myst1 MYST_ID=myst1 cargo run
-DOTENV_FILE=.env.myst2 MYST_ID=myst2 cargo run
-```
-
-Nunca commite `.env*` com valores (só os `.example` vão ao git).
-
-Variáveis relevantes:
-
-- `TOKEN`, `CLIENT`, `MYST_ID`, `PREFIX`, `GUILDS`, `OWNER_IDS`, `DATABASE_PATH`, `RUST_LOG`.
-- `DENO_PATH`: caminho absoluto do deno (solver JS do yt-dlp). O bot usa `deno:<DENO_PATH>` primeiro e `node` de reserva.
-- `YTDLP_COOKIES_PATH`: cookies Netscape para yt-dlp (opcional; fallback `cookies.txt` se existir).
-- `SPOTIFY_CLIENT_ID`/`SPOTIFY_CLIENT_SECRET`: opcionais; habilitam Spotify API oficial com paginação completa de playlist/álbum.
-- `ENABLE_SLASH`: reservado (deploy/controlado via CLI por enquanto).
+> Nunca commite `.env*` com valores — só os `.example` vão ao git.
 
 ### Mais de 2 instâncias
 
-O código hoje conhece só `myst1` e `myst2` (`enum BotId` em `src/config.rs`;
+O código conhece apenas `myst1` e `myst2` (`enum BotId` em `src/config.rs`;
 `bot_id_from_env()` em `src/discord.rs` só reconhece `"myst2"`). Para um 3º bot:
 
 1. Adicione a variante ao `enum BotId` (e a `name()`/`expected_prefix()`).
 2. Estenda `bot_id_from_env()` para reconhecer o novo `MYST_ID`.
-3. Copie `.env.myst2.example` para `.env.myst3.example`, ajuste e gere `.env.myst3`.
+3. Copie `.env.myst2.example` → `.env.myst3.example`, ajuste e gere `.env.myst3`.
 4. Rode com `DOTENV_FILE=.env.myst3 MYST_ID=myst3` (systemd: `mystmusic@myst3`).
 
-## Atualizar yt-dlp (Raspberry Pi 4, Ubuntu 24.04)
-
-Este projeto usa o binário em `~/.local/bin/yt-dlp` (ou o primeiro `yt-dlp` no PATH). Atualização simples:
+## Build e execução
 
 ```sh
-~/.local/bin/yt-dlp -U
-# ou, se instalado via pip/pipx:
-# python3 -m pip install -U yt-dlp
-# pipx upgrade yt-dlp
+cargo build --release
+
+# rodar uma instância (o binário lê DOTENV_FILE, default .env)
+DOTENV_FILE=.env.myst1 MYST_ID=myst1 ./target/release/mystmusic
 ```
 
-Script rápido:
+Subcomandos do binário:
 
 ```sh
-#!/usr/bin/env bash
-set -euo pipefail
-YTDLP="${YTDLP:-$HOME/.local/bin/yt-dlp}"
-"$YTDLP" -U
-"$YTDLP" --version
+mystmusic              # inicia o bot
+mystmusic deploy-slash # registra slash commands nas GUILDS do .env
+mystmusic clear-slash  # remove slash commands das GUILDS + globais
+mystmusic --help
 ```
 
-## Slash commands e deploy operacional
+## Comandos
 
-Deploy (registra nas `GUILDS` do `.env`, atualiza na hora; limpa globais para evitar duplicação):
+Comandos de texto (prefixo da instância) e slash equivalentes. `play`/`skip`/
+`stop` etc. existem nos dois; o texto tem aliases.
+
+| Comando | Ação |
+| --- | --- |
+| `play <música>` (`p`, `pn`/`playnow`, `playsc`) | Enfileira (ou toca já, se fila vazia). `playsc` busca no SoundCloud. |
+| `skip` (`s`, `next`, `fs`) | Pula a faixa atual. |
+| `stop` (`dc`, `sair`) | Para, limpa a fila e sai do canal. |
+| `pause` / `resume` | Pausa / retoma. |
+| `restart` | Reinicia a faixa atual. |
+| `seek <tempo>` | Pula para `MM:SS`, `H:MM:SS` ou segundos. |
+| `queue` (`q`) | Mostra a fila (paginada). |
+| `np` (`nowplaying`) | Mostra a faixa atual. |
+| `remove <pos>` / `move <de> <para>` | Edita a fila. |
+| `shuffle` / `loop` / `autoplay` | Embaralha / loop da faixa / autoplay. |
+| `bass <dB>` / `nightcore <vel>` | Ajusta FX ao vivo / por restart. |
+| `goto <página>` | Pula para página da fila. |
+| `clear` | Limpa a fila futura (mantém a atual). |
+| `playlist <sub>` | `criar`/`excluir`/`renomear`/`add`/`remover`/`mover`/`listar`/`tocar`. |
+| `playlists` | Lista playlists (servidor). |
+| `history` | Histórico do servidor (paginado). |
+| `ping` / `help` | Latência / ajuda. |
+
+> `back`/`previous` e `volume` ainda não foram portados (respondem com aviso).
+
+## Deploy
+
+Instalar a unit systemd (template `mystmusic@.service`, lê `/opt/mystmusic/.env.%i`):
 
 ```sh
-DOTENV_FILE=.env.myst1 MYST_ID=myst1 cargo run -- deploy-slash
-# release:
-./target/release/mystmusic deploy-slash
-# ou script:
-DOTENV_FILE=.env.myst1 MYST_ID=myst1 ./scripts/deploy-slash.sh
+./scripts/install-systemd.sh
+sudo systemctl enable --now mystmusic@myst1
+sudo systemctl enable --now mystmusic@myst2
 ```
 
-Limpar: `cargo run -- clear-slash`.
-
-Deploy completo (build release + deploy slash + restart systemd se instalado):
+Build + deploy de slash + restart do serviço:
 
 ```sh
 DOTENV_FILE=.env.myst1 MYST_ID=myst1 SERVICE=mystmusic@myst1 ./scripts/deploy.sh
 ```
 
-Instalar unit systemd:
+Apenas registrar slash commands:
 
 ```sh
-./scripts/install-systemd.sh
-sudo systemctl enable --now mystmusic@myst1
+DOTENV_FILE=.env.myst1 MYST_ID=myst1 ./scripts/deploy-slash.sh
 ```
 
-Definições e handlers ficam em `src/slash.rs` (`definitions()` + `handle()`), para adicionar comandos novos sem espalhar lógica.
-
-## Dependências externas
-
-- `yt-dlp` + `ffmpeg` no PATH.
-- **deno** recomendado (challenge do YouTube):
+## Desenvolvimento
 
 ```sh
-curl -fsSL https://deno.land/install.sh | DENO_INSTALL="$HOME/.deno" sh
-# no .env: DENO_PATH=$HOME/.deno/bin/deno
-```
-
-## Build
-
-Pré-requisitos do sistema: `build-essential cmake pkg-config libopus-dev libsqlite3-dev`.
-
-```sh
-cargo check
-cargo test
-cargo build --release
-```
-
-## Testes
-
-```sh
-cargo test   # formato/seek, fila/estado, db, resolve args/erros, ffmpeg args, discord routing
+cargo test          # formato/seek, fila/estado, db, resolve, ffmpeg args, discord routing
 cargo clippy -- -D warnings
 cargo fmt --check
 ```
+
+Para adicionar um comando: crie-o em `slash::definitions()` e trate em
+`slash::handle()`; o texto correspondente vai em `discord::handle_command`.
+
+## Atualizar yt-dlp (Raspberry Pi 4, Ubuntu 24.04)
+
+```sh
+~/.local/bin/yt-dlp -U          # ou: python3 -m pip install -U yt-dlp / pipx upgrade yt-dlp
+# timer diário (opcional): systemd/ytdlp-update.{service,timer}
+```
+
+## Ainda não portado do projeto JS
+
+Mixer overlay/SFX de entrada, `back`/`previous`, `volume` global, prefetch/
+reconexão avançada e demais paridades menores de UX.

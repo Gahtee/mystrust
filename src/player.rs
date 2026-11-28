@@ -132,6 +132,17 @@ impl PlayerEngine {
             .clone()
     }
 
+    /// Painel "Tocando Agora" por guild, separado do `live` para sobreviver ao
+    /// `stop_live` da transição de faixa — assim o embed é editado, não duplicado.
+    fn panel_guard() -> Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>> {
+        use std::sync::OnceLock;
+        static PANELS: OnceLock<Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>>> =
+            OnceLock::new();
+        PANELS
+            .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+            .clone()
+    }
+
     fn prefetch_guard() -> Arc<Mutex<HashMap<u64, Prefetched>>> {
         use std::sync::OnceLock;
         static PF: OnceLock<Arc<Mutex<HashMap<u64, Prefetched>>>> = OnceLock::new();
@@ -408,21 +419,41 @@ impl PlayerEngine {
         {
             let live = Self::live_guard();
             let mut live = live.lock().await;
-            if let Some(old) = live.remove(&guild_id.get()) {
-                Self::disable_panel(&self.http, old.panel_channel, old.panel_message).await;
-                drop(old);
+            // Painel guardado sobrevive ao stop_live da transição: edita, não duplica.
+            let stashed = Self::panel_guard().lock().await.remove(&guild_id.get());
+            let mut panel_message = stashed
+                .filter(|(ch, _)| *ch == text_channel)
+                .map(|(_, mid)| mid);
+            if let Some(mid) = panel_message {
+                let snap = self.state.snapshot(self.bot, guild_id.get());
+                let reused = if let Some(track) = snap.first() {
+                    let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
+                    let edit = crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
+                    text_channel
+                        .edit_message(&self.http, mid, edit)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if !reused {
+                    let _ = self.http.delete_message(text_channel, mid, None).await;
+                    panel_message = None;
+                }
             }
-            let panel_message = Self::send_panel(
-                &self.http,
-                &self.state,
-                self.bot,
-                guild_id.get(),
-                text_channel,
-                None,
-                seek_secs as f64,
-                false,
-            )
-            .await;
+            if panel_message.is_none() {
+                panel_message = Self::send_panel(
+                    &self.http,
+                    &self.state,
+                    self.bot,
+                    guild_id.get(),
+                    text_channel,
+                    None,
+                    seek_secs as f64,
+                    false,
+                )
+                .await;
+            }
             live.insert(
                 guild_id.get(),
                 LivePlayback {
@@ -558,6 +589,7 @@ impl PlayerEngine {
                 }
             }
             info!("[perf] fila esgotada — permanecendo no canal");
+            Self::take_and_disable_panel(&self.http, guild_id).await;
             return;
         }
         if let Err(e) = self
@@ -613,6 +645,7 @@ impl PlayerEngine {
                     }
                 }
             }
+            Self::take_and_disable_panel(&self.http, guild_id).await;
             return Ok(true);
         }
         self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
@@ -624,6 +657,7 @@ impl PlayerEngine {
     pub async fn stop(&self, guild_id: GuildId) -> Result<usize> {
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
+        Self::take_and_disable_panel(&self.http, guild_id).await;
         let n = self.state.clear(self.bot, guild_id.get());
         crate::voice::leave_channel(&self.songbird, guild_id).await;
         Ok(n)
@@ -1044,6 +1078,14 @@ impl PlayerEngine {
         let _ = channel.edit_message(http, msg_id, edit).await;
     }
 
+    /// Fim de reprodução sem próxima faixa: tira os botões do painel guardado.
+    async fn take_and_disable_panel(http: &Arc<Http>, guild_id: GuildId) {
+        let taken = Self::panel_guard().lock().await.remove(&guild_id.get());
+        if let Some((ch, mid)) = taken {
+            Self::disable_panel(http, ch, Some(mid)).await;
+        }
+    }
+
     fn autoplay_seeds(
         &self,
         guild_id: GuildId,
@@ -1325,7 +1367,13 @@ impl PlayerEngine {
         let mut live = live.lock().await;
         if let Some(mut l) = live.remove(&guild_id.get()) {
             let _ = l.handle.stop();
-            Self::disable_panel(&self.http, l.panel_channel, l.panel_message).await;
+            // Guarda o painel para a próxima faixa editar (não duplicar embed).
+            if let Some(mid) = l.panel_message {
+                Self::panel_guard()
+                    .lock()
+                    .await
+                    .insert(guild_id.get(), (l.panel_channel, mid));
+            }
             l.guard.kill_now().await;
         }
     }

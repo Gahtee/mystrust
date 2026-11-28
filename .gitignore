@@ -1,8 +1,5 @@
 /target/
-db/*.db
-db/*.sqlite*
-db/*.wal
-db/*.shm
+db/
 .env
 .env.*
 !.env.myst1.example
