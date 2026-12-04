@@ -440,7 +440,10 @@ fn drain_stderr(stderr: Option<std::process::ChildStderr>, name: &'static str) {
                 }
             }
         })
-        .expect("falha ao criar thread de stderr");
+        .map(|_| ())
+        .unwrap_or_else(|e| {
+            warn!("falha ao criar thread de stderr ({name}): {e}");
+        });
 }
 
 /// Leitor PCM: consome o stdout do ffmpeg (bytes `s16le` intercalados),

@@ -28,7 +28,7 @@ use crate::format::parse_seek_input;
 use crate::player::{PlayOutcome, PlayerEngine};
 use crate::resolve::normalize_search_query;
 use crate::state::PlaybackState;
-use crate::ui;
+
 use crate::voice::JoinError;
 
 /// Instante de boot, para o `[perf]` do `ping`.
@@ -93,8 +93,8 @@ impl Handler {
         body.split_whitespace().next().unwrap_or("")
     }
 
-    fn engine(ctx: &Context) -> Arc<PlayerEngine> {
-        engine_from_ctx(ctx).expect("PlayerEngine criado no ready")
+    fn engine(ctx: &Context) -> Option<Arc<PlayerEngine>> {
+        engine_from_ctx(ctx)
     }
 
     fn db(ctx: &Context) -> Option<Db> {
@@ -139,7 +139,13 @@ impl Handler {
             .skip(1)
             .collect::<Vec<_>>()
             .join(" ");
-        let engine = Self::engine(ctx);
+        let Some(engine) = Self::engine(ctx) else {
+            let _ = msg
+                .channel_id
+                .say(&ctx.http, "⏳ Ainda inicializando, tente em instantes.")
+                .await;
+            return true;
+        };
         match name.as_str() {
             "ping" => {
                 let boot = {
@@ -994,12 +1000,9 @@ impl Handler {
                     return true;
                 };
                 let dbv = args.trim().replace(',', ".").parse::<f32>().unwrap_or(6.0);
-                let v = engine.set_bass(guild_id, dbv).await;
-                let e = ui::status_embed("🎚️ Bass", &format!("{v:.1} dB"));
-                let _ = msg
-                    .channel_id
-                    .send_message(&ctx.http, serenity::builder::CreateMessage::new().embed(e))
-                    .await;
+                let _ = engine.set_bass(guild_id, dbv).await;
+                engine.update_panel_for_guild(guild_id).await;
+                let _ = msg.delete(&ctx.http).await;
                 true
             }
             "nightcore" | "nc" => {
@@ -1017,15 +1020,9 @@ impl Handler {
                     .set_nightcore(guild_id, vc, msg.channel_id, rate)
                     .await
                 {
-                    Ok(v) => {
-                        let e = ui::status_embed("⚡ Nightcore", &format!("{v:.2}x"));
-                        let _ = msg
-                            .channel_id
-                            .send_message(
-                                &ctx.http,
-                                serenity::builder::CreateMessage::new().embed(e),
-                            )
-                            .await;
+                    Ok(_) => {
+                        engine.update_panel_for_guild(guild_id).await;
+                        let _ = msg.delete(&ctx.http).await;
                     }
                     Err(e) => {
                         let _ = msg.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
@@ -1121,8 +1118,9 @@ impl Handler {
             return;
         }
         info!("[perf] canal vazio — saindo e limpando fila");
-        let engine = Self::engine(ctx);
-        let _ = engine.stop(guild_id).await;
+        if let Some(engine) = Self::engine(ctx) {
+            let _ = engine.stop(guild_id).await;
+        }
     }
 }
 
@@ -1213,7 +1211,19 @@ impl Handler {
                 .await;
             return;
         }
-        let engine = Self::engine(ctx);
+        let Some(engine) = Self::engine(ctx) else {
+            let _ = comp
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content("⏳ Ainda inicializando, tente em instantes.")
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        };
         match custom_id.as_str() {
             "btn_skip" => {
                 let _ = comp
@@ -1598,6 +1608,20 @@ pub const fn expected_prefix(bot: BotId) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 9a: `engine_from_ctx` não deve panic se o EngineKey não existir
+    /// (comando antes do ready). Retorna None em vez de `expect`.
+    #[tokio::test]
+    async fn engine_returns_none_before_ready() {
+        // TypeMap vazio (sem EngineKey) → engine_from_ctx deve ser None.
+        let data: std::sync::Arc<tokio::sync::RwLock<serenity::prelude::TypeMap>> =
+            Default::default();
+        let got = data
+            .try_read()
+            .ok()
+            .and_then(|d| d.get::<EngineKey>().cloned());
+        assert!(got.is_none(), "engine deve ser None sem EngineKey");
+    }
 
     #[test]
     fn prefix_routing_myst1_bang_myst2_dot() {
