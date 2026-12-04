@@ -176,12 +176,12 @@ fn pick_stream(data: &YtDlpMeta) -> Option<StreamTarget> {
         .iter()
         .find(|f| f.acodec.as_deref() == Some("opus") && has_http_url(f))
         .or_else(|| formats.iter().find(|f| has_http_url(f)))?;
-    let headers = pick.http_headers.as_ref().map(|h| {
+    // Headers: só `User-Agent`. Os extras do yt-dlp (Accept, Sec-Fetch-Mode…)
+    // fazem o googlevideo responder 400 e o ffmpeg não abre a URL.
+    let headers = pick.http_headers.as_ref().and_then(|h| {
         h.iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect::<Vec<_>>()
-            .join("\r\n")
-            + "\r\n"
+            .find(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+            .map(|(_, v)| format!("User-Agent: {v}\r\n"))
     });
     Some(StreamTarget {
         url: pick.url.clone()?,
@@ -486,6 +486,15 @@ pub async fn resolve_track(query: &str, requested_by: &str) -> Result<ResolvedTr
         .await
         .context("fila de resolução cheia (timeout de espera)")?
         .map_err(|e| anyhow::anyhow!("semáforo de resolução: {e}"))?;
+    resolve_track_inner(query, requested_by).await
+}
+
+/// Corpo da resolução SEM adquirir o semáforo. Usado pelo prefetch, que já
+/// segura o permit via `try_acquire` (chamar `resolve_track` aqui re-adquiriria
+/// e travaria o único permit — auto-deadlock).
+pub async fn resolve_track_inner(query: &str, requested_by: &str) -> Result<ResolvedTrack> {
+    let query = query.trim();
+    anyhow::ensure!(!query.is_empty(), "query vazia");
     let cookies = ytdlp_cookies_path();
     let runtimes = js_runtimes();
     if !deno_available() {
@@ -515,6 +524,35 @@ pub async fn resolve_track(query: &str, requested_by: &str) -> Result<ResolvedTr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 2 (guarda): `run_ytdlp` usa `output()`, que mata o filho no drop
+    /// do timeout. Este teste garante que o comportamento não regrida para
+    /// `spawn()` (que sobreviveria ao drop e deixaria órfão).
+    #[tokio::test]
+    async fn run_ytdlp_kills_child_on_timeout() {
+        let args = vec!["30".to_string()]; // `sleep 30`
+        let t0 = std::time::Instant::now();
+        let res = run_ytdlp(&args, Duration::from_millis(300)).await;
+        assert!(res.is_err(), "deveria estourar o timeout");
+        assert!(t0.elapsed() < Duration::from_secs(2), "timeout não respeitado");
+        let out = std::process::Command::new("pgrep")
+            .args(["-x", "sleep"])
+            .output()
+            .expect("pgrep");
+        let pids = String::from_utf8_lossy(&out.stdout);
+        let mut alive = Vec::new();
+        for pid in pids.split_whitespace() {
+            if let Ok(cmd) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
+                if cmd.replace('\0', " ").trim() == "sleep 30" {
+                    alive.push(pid.to_string());
+                }
+            }
+        }
+        assert!(
+            alive.is_empty(),
+            "processo filho sobreviveu ao timeout (órfão): {alive:?}"
+        );
+    }
 
     #[test]
     fn args_link_vs_busca() {
@@ -587,6 +625,29 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(pick_stream(&data).unwrap().url, "https://x/b");
+    }
+
+    #[test]
+    fn pick_stream_headers_only_user_agent() {
+        // Só User-Agent vira header; Accept/Sec-Fetch-Mode (que causam 400 no
+        // googlevideo) são descartados.
+        let data: YtDlpMeta = serde_json::from_value(serde_json::json!({
+            "formats": [{
+                "url": "https://x/opus",
+                "acodec": "opus",
+                "http_headers": {
+                    "User-Agent": "UA/1.0",
+                    "Accept": "*/*",
+                    "Accept-Language": "en",
+                    "Sec-Fetch-Mode": "cors"
+                }
+            }]
+        }))
+        .unwrap();
+        let h = pick_stream(&data).unwrap().headers.unwrap();
+        assert_eq!(h, "User-Agent: UA/1.0\r\n");
+        assert!(!h.contains("Accept"));
+        assert!(!h.contains("Sec-Fetch"));
     }
 
     #[test]
