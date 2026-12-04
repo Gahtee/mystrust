@@ -554,6 +554,18 @@ mod tests {
         );
     }
 
+    /// Item 7: os dois `resolve_semaphore()` (player.rs e resolve.rs) devem
+    /// ser o MESMO semáforo. Antes eram `OnceLock` separados → 2 permits.
+    #[test]
+    fn resolve_semaphore_is_shared() {
+        let a = crate::resolve::resolve_semaphore();
+        let b = crate::player::resolve_semaphore_for_test();
+        assert!(
+            std::ptr::eq(a, b),
+            "player e resolve devem compartilhar o mesmo Semaphore"
+        );
+    }
+
     #[test]
     fn args_link_vs_busca() {
         let rt = ["node".to_string()];

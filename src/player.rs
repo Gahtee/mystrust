@@ -23,10 +23,15 @@ use tracing::{info, warn};
 /// Semáforo de resolução: UM yt-dlp por vez por processo (o Pi satura com o
 /// challenge a 175% CPU; 2+ simultâneos degradam todos). `acquire` com o
 /// timeout do yt-dlp; a Fase 2 dará prioridade ao pedido do usuário.
-fn resolve_semaphore() -> &'static Semaphore {
-    use std::sync::OnceLock;
-    static SEM: OnceLock<Semaphore> = OnceLock::new();
-    SEM.get_or_init(|| Semaphore::new(1))
+/// Usa o MESMO semáforo do `resolve.rs` (item 7: unificado).
+pub(crate) fn resolve_semaphore() -> &'static Semaphore {
+    crate::resolve::resolve_semaphore()
+}
+
+/// Exposto só para teste: prova que player e resolve compartilham o semáforo.
+#[cfg(test)]
+pub(crate) fn resolve_semaphore_for_test() -> &'static Semaphore {
+    resolve_semaphore()
 }
 
 use crate::audio::source::AudioFx;
@@ -227,7 +232,7 @@ impl PlayerEngine {
             return Ok(PlayOutcome::Queued { position: pos });
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, t_cmd, 0)
+            .start_current(guild_id, channel_id, text_channel, t_cmd, 0, true)
             .await
         {
             let snap = self.state.snapshot(self.bot, guild_id.get());
@@ -248,6 +253,7 @@ impl PlayerEngine {
         text_channel: ChannelId,
         t_cmd: Instant,
         seek_secs: u64,
+        new_track: bool,
     ) -> Result<()> {
         let cur = self
             .state
@@ -419,41 +425,74 @@ impl PlayerEngine {
         {
             let live = Self::live_guard();
             let mut live = live.lock().await;
-            // Painel guardado sobrevive ao stop_live da transição: edita, não duplica.
-            let stashed = Self::panel_guard().lock().await.remove(&guild_id.get());
-            let mut panel_message = stashed
+            // Painel guardado da faixa anterior (sobrevive ao stop_live da transição).
+            let old = Self::panel_guard()
+                .lock()
+                .await
+                .remove(&guild_id.get())
                 .filter(|(ch, _)| *ch == text_channel)
                 .map(|(_, mid)| mid);
-            if let Some(mid) = panel_message {
-                let snap = self.state.snapshot(self.bot, guild_id.get());
-                let reused = if let Some(track) = snap.first() {
-                    let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
-                    let edit = crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
-                    text_channel
-                        .edit_message(&self.http, mid, edit)
-                        .await
-                        .is_ok()
-                } else {
-                    false
-                };
-                if !reused {
-                    let _ = self.http.delete_message(text_channel, mid, None).await;
-                    panel_message = None;
-                }
-            }
-            if panel_message.is_none() {
-                panel_message = Self::send_panel(
+            let panel_message = if new_track {
+                // Faixa nova: apaga o painel antigo e reenvia (mensagem fresca no rodapé).
+                Self::send_panel(
                     &self.http,
                     &self.state,
                     self.bot,
                     guild_id.get(),
                     text_channel,
-                    None,
+                    old,
                     seek_secs as f64,
                     false,
                 )
-                .await;
-            }
+                .await
+            } else {
+                // Mesma faixa (restart/seek/nightcore): edita o painel no lugar.
+                match old {
+                    Some(mid) => {
+                        let snap = self.state.snapshot(self.bot, guild_id.get());
+                        let reused = if let Some(track) = snap.first() {
+                            let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
+                            let edit =
+                                crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
+                            text_channel
+                                .edit_message(&self.http, mid, edit)
+                                .await
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        if reused {
+                            Some(mid)
+                        } else {
+                            let _ = self.http.delete_message(text_channel, mid, None).await;
+                            Self::send_panel(
+                                &self.http,
+                                &self.state,
+                                self.bot,
+                                guild_id.get(),
+                                text_channel,
+                                None,
+                                seek_secs as f64,
+                                false,
+                            )
+                            .await
+                        }
+                    }
+                    None => {
+                        Self::send_panel(
+                            &self.http,
+                            &self.state,
+                            self.bot,
+                            guild_id.get(),
+                            text_channel,
+                            None,
+                            seek_secs as f64,
+                            false,
+                        )
+                        .await
+                    }
+                }
+            };
             live.insert(
                 guild_id.get(),
                 LivePlayback {
@@ -571,7 +610,7 @@ impl PlayerEngine {
                         .await
                 {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
                         .await
                     {
                         warn!("falha ao iniciar autoplay: {e:#}");
@@ -580,7 +619,7 @@ impl PlayerEngine {
                 }
                 if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
                         .await
                     {
                         warn!("falha ao iniciar autoplay preenchido: {e:#}");
@@ -593,7 +632,7 @@ impl PlayerEngine {
             return;
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
             .await
         {
             warn!("falha ao avançar fila: {e:#}");
@@ -628,7 +667,7 @@ impl PlayerEngine {
                             .await
                     {
                         if let Err(e) = self
-                            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
                             .await
                         {
                             warn!("falha ao iniciar autoplay após skip: {e:#}");
@@ -638,7 +677,7 @@ impl PlayerEngine {
                 }
                 if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
                         .await
                     {
                         warn!("falha ao iniciar autoplay preenchido após skip: {e:#}");
@@ -648,7 +687,7 @@ impl PlayerEngine {
             Self::take_and_disable_panel(&self.http, guild_id).await;
             return Ok(true);
         }
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
             .await?;
         Ok(true)
     }
@@ -679,7 +718,7 @@ impl PlayerEngine {
         }
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
             .await?;
         Ok(true)
     }
@@ -696,7 +735,7 @@ impl PlayerEngine {
         }
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), secs)
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), secs, false)
             .await?;
         Ok(true)
     }
@@ -752,7 +791,7 @@ impl PlayerEngine {
         }
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), elapsed)
+        self.start_current(guild_id, channel_id, text_channel, Instant::now(), elapsed, false)
             .await
     }
 
@@ -920,7 +959,7 @@ impl PlayerEngine {
         }
         anyhow::ensure!(added > 0, "fila cheia (500)");
         if was_empty {
-            self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+            self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
                 .await?;
         } else {
             let gen = self.state.generation(self.bot, guild_id.get());
@@ -1000,7 +1039,7 @@ impl PlayerEngine {
                 return;
             }
             info!("[perf] prefetch iniciando: {:?}", next.query);
-            match resolve_track(&next.query, &next.requested_by).await {
+            match crate::resolve::resolve_track_inner(&next.query, &next.requested_by).await {
                 Ok(resolved) => {
                     if eng.state.generation(eng.bot, guild_id) != gen {
                         return;
@@ -1028,6 +1067,8 @@ impl PlayerEngine {
         crate::ui::PanelFlags {
             autoplay: state.autoplay_enabled(bot, guild_id),
             loop_enabled: state.loop_enabled(bot, guild_id),
+            bass_db: state.bass_db(bot, guild_id),
+            nightcore: state.nightcore_rate(bot, guild_id),
         }
     }
 
@@ -1352,7 +1393,7 @@ impl PlayerEngine {
             let eng2 = Arc::clone(&eng);
             tokio::spawn(async move {
                 if let Err(e) = eng2
-                    .start_current(guild_id, channel_id, text_channel, Instant::now(), 0)
+                    .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
                     .await
                 {
                     warn!("watchdog retry falhou: {e:#}");
