@@ -99,6 +99,9 @@ struct AutoplayFill {
     done: Arc<tokio::sync::Notify>,
 }
 
+/// Mapa de painéis "Tocando Agora" por guild (usado no `panel_guard`).
+type PanelMap = Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>>;
+
 /// Motor: um por processo (partilhado entre guilds do MESMO bot).
 pub struct PlayerEngine {
     bot: BotId,
@@ -139,10 +142,9 @@ impl PlayerEngine {
 
     /// Painel "Tocando Agora" por guild, separado do `live` para sobreviver ao
     /// `stop_live` da transição de faixa — assim o embed é editado, não duplicado.
-    fn panel_guard() -> Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>> {
+    fn panel_guard() -> PanelMap {
         use std::sync::OnceLock;
-        static PANELS: OnceLock<Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>>> =
-            OnceLock::new();
+        static PANELS: OnceLock<PanelMap> = OnceLock::new();
         PANELS
             .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
             .clone()
@@ -667,7 +669,14 @@ impl PlayerEngine {
                             .await
                     {
                         if let Err(e) = self
-                            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                            .start_current(
+                                guild_id,
+                                channel_id,
+                                text_channel,
+                                Instant::now(),
+                                0,
+                                true,
+                            )
                             .await
                         {
                             warn!("falha ao iniciar autoplay após skip: {e:#}");
@@ -735,8 +744,15 @@ impl PlayerEngine {
         }
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), secs, false)
-            .await?;
+        self.start_current(
+            guild_id,
+            channel_id,
+            text_channel,
+            Instant::now(),
+            secs,
+            false,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -791,8 +807,15 @@ impl PlayerEngine {
         }
         self.state.bump_generation(self.bot, guild_id.get());
         self.stop_live(guild_id).await;
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), elapsed, false)
-            .await
+        self.start_current(
+            guild_id,
+            channel_id,
+            text_channel,
+            Instant::now(),
+            elapsed,
+            false,
+        )
+        .await
     }
 
     pub async fn is_paused(&self, guild_id: GuildId) -> bool {

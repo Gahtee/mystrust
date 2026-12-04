@@ -632,6 +632,10 @@ mod tests {
         // 10.255.255.1:81 nunca responde; sem max-time interno, pendura.
         let res = curl_json(&["-sS", "http://10.255.255.1:81/"]).await;
         assert!(res.is_err(), "curl deveria falhar (timeout)");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "curl demorou demais: {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(20),
+            "curl demorou demais: {:?}",
+            t0.elapsed()
+        );
     }
 }

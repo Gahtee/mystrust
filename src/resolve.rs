@@ -534,7 +534,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         let res = run_ytdlp(&args, Duration::from_millis(300)).await;
         assert!(res.is_err(), "deveria estourar o timeout");
-        assert!(t0.elapsed() < Duration::from_secs(2), "timeout não respeitado");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "timeout não respeitado"
+        );
         let out = std::process::Command::new("pgrep")
             .args(["-x", "sleep"])
             .output()

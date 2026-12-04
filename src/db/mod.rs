@@ -535,7 +535,11 @@ mod tests {
     async fn history_includes_started_and_success_excludes_failed() {
         let dir = std::env::temp_dir().join(format!("mystmusic-test4-{}", std::process::id()));
         let db = Db::open(&dir.join("t.db")).unwrap();
-        for (q, st) in [("started", "STARTED"), ("success", "SUCCESS"), ("failed", "FAILED")] {
+        for (q, st) in [
+            ("started", "STARTED"),
+            ("success", "SUCCESS"),
+            ("failed", "FAILED"),
+        ] {
             db.log_play(PlayLog {
                 guild_id: "1".into(),
                 requested_by: Some("u1".into()),
@@ -548,10 +552,22 @@ mod tests {
             .unwrap();
         }
         let rows = db.history("1", 10).await.unwrap();
-        let titles: Vec<_> = rows.iter().filter_map(|r| r.resolved_title.as_deref()).collect();
-        assert!(titles.contains(&"started"), "STARTED deve aparecer: {titles:?}");
-        assert!(titles.contains(&"success"), "SUCCESS deve aparecer: {titles:?}");
-        assert!(!titles.contains(&"failed"), "FAILED não deve aparecer: {titles:?}");
+        let titles: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.resolved_title.as_deref())
+            .collect();
+        assert!(
+            titles.contains(&"started"),
+            "STARTED deve aparecer: {titles:?}"
+        );
+        assert!(
+            titles.contains(&"success"),
+            "SUCCESS deve aparecer: {titles:?}"
+        );
+        assert!(
+            !titles.contains(&"failed"),
+            "FAILED não deve aparecer: {titles:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
