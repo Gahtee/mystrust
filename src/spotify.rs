@@ -116,8 +116,10 @@ pub fn spotify_creds() -> Option<(String, String)> {
 }
 
 async fn curl_json(args: &[&str]) -> Result<serde_json::Value> {
+    let mut full: Vec<&str> = vec!["-sS", "--max-time", "15"];
+    full.extend_from_slice(args);
     let out = Command::new("curl")
-        .args(args)
+        .args(&full)
         .output()
         .await
         .context("falha ao executar curl")?;
@@ -128,8 +130,10 @@ async fn curl_json(args: &[&str]) -> Result<serde_json::Value> {
 }
 
 async fn curl_text(args: &[&str]) -> Result<String> {
+    let mut full: Vec<&str> = vec!["-sS", "--max-time", "15"];
+    full.extend_from_slice(args);
     let out = Command::new("curl")
-        .args(args)
+        .args(&full)
         .output()
         .await
         .context("falha ao executar curl")?;
@@ -613,4 +617,21 @@ pub async fn resolve_spotify(input: &str, requested_by: &str) -> Result<SpotifyR
         warn!("Spotify sem SPOTIFY_CLIENT_ID/SECRET — usando embed (pode limitar em ~100 faixas)");
     }
     resolve_via_embed(&r, requested_by).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 10: `curl_json` deve aplicar `--max-time` por conta própria
+    /// (não pendurar forever). Usa IP não roteável que aceita conexão mas
+    /// nunca responde; sem `--max-time` interno, pendura.
+    #[tokio::test]
+    async fn curl_json_respects_max_time() {
+        let t0 = std::time::Instant::now();
+        // 10.255.255.1:81 nunca responde; sem max-time interno, pendura.
+        let res = curl_json(&["-sS", "http://10.255.255.1:81/"]).await;
+        assert!(res.is_err(), "curl deveria falhar (timeout)");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "curl demorou demais: {:?}", t0.elapsed());
+    }
 }
