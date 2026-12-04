@@ -193,7 +193,7 @@ impl Db {
                             let out: Result<Vec<HistoryRow>> = (|| {
                                 let mut stmt = conn.prepare(
                                     "SELECT resolved_title, requested_by, created_at, query \
-                                     FROM play_logs WHERE guild_id = ?1 AND status = 'SUCCESS' \
+                                     FROM play_logs WHERE guild_id = ?1 AND status IN ('STARTED','SUCCESS') \
                                      ORDER BY id DESC LIMIT ?2",
                                 )?;
                                 let rows = stmt
@@ -528,6 +528,30 @@ mod tests {
             rows[0].resolved_title.as_deref(),
             Some("Never Gonna Give You Up")
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn history_includes_started_and_success_excludes_failed() {
+        let dir = std::env::temp_dir().join(format!("mystmusic-test4-{}", std::process::id()));
+        let db = Db::open(&dir.join("t.db")).unwrap();
+        for (q, st) in [("started", "STARTED"), ("success", "SUCCESS"), ("failed", "FAILED")] {
+            db.log_play(PlayLog {
+                guild_id: "1".into(),
+                requested_by: Some("u1".into()),
+                query: q.into(),
+                resolved_title: Some(q.into()),
+                status: st.into(),
+                error_message: None,
+            })
+            .await
+            .unwrap();
+        }
+        let rows = db.history("1", 10).await.unwrap();
+        let titles: Vec<_> = rows.iter().filter_map(|r| r.resolved_title.as_deref()).collect();
+        assert!(titles.contains(&"started"), "STARTED deve aparecer: {titles:?}");
+        assert!(titles.contains(&"success"), "SUCCESS deve aparecer: {titles:?}");
+        assert!(!titles.contains(&"failed"), "FAILED não deve aparecer: {titles:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
