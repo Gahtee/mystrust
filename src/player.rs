@@ -434,63 +434,46 @@ impl PlayerEngine {
             },
         );
 
-        {
-            let live = Self::live_guard();
-            let mut live = live.lock().await;
-            // Painel guardado da faixa anterior (sobrevive ao stop_live da transição).
-            let old = Self::panel_guard()
-                .lock()
-                .await
-                .remove(&guild_id.get())
-                .filter(|(ch, _)| *ch == text_channel)
-                .map(|(_, mid)| mid);
-            let panel_message = if new_track {
-                // Faixa nova: apaga o painel antigo e reenvia (mensagem fresca no rodapé).
-                Self::send_panel(
-                    &self.http,
-                    &self.state,
-                    self.bot,
-                    guild_id.get(),
-                    text_channel,
-                    old,
-                    seek_secs as f64,
-                    false,
-                )
-                .await
-            } else {
-                // Mesma faixa (restart/seek/nightcore): edita o painel no lugar.
-                match old {
-                    Some(mid) => {
-                        let snap = self.state.snapshot(self.bot, guild_id.get());
-                        let reused = if let Some(track) = snap.first() {
-                            let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
-                            let edit =
-                                crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
-                            text_channel
-                                .edit_message(&self.http, mid, edit)
-                                .await
-                                .is_ok()
-                        } else {
-                            false
-                        };
-                        if reused {
-                            Some(mid)
-                        } else {
-                            let _ = self.http.delete_message(text_channel, mid, None).await;
-                            Self::send_panel(
-                                &self.http,
-                                &self.state,
-                                self.bot,
-                                guild_id.get(),
-                                text_channel,
-                                None,
-                                seek_secs as f64,
-                                false,
-                            )
+        // Painel (HTTP) roda FORA do lock global do live (item 3).
+        let old = Self::panel_guard()
+            .lock()
+            .await
+            .remove(&guild_id.get())
+            .filter(|(ch, _)| *ch == text_channel)
+            .map(|(_, mid)| mid);
+        let panel_message = if new_track {
+            // Faixa nova: apaga o painel antigo e reenvia (mensagem fresca no rodapé).
+            Self::send_panel(
+                &self.http,
+                &self.state,
+                self.bot,
+                guild_id.get(),
+                text_channel,
+                old,
+                seek_secs as f64,
+                false,
+            )
+            .await
+        } else {
+            // Mesma faixa (restart/seek/nightcore): edita o painel no lugar.
+            match old {
+                Some(mid) => {
+                    let snap = self.state.snapshot(self.bot, guild_id.get());
+                    let reused = if let Some(track) = snap.first() {
+                        let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
+                        let edit =
+                            crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
+                        text_channel
+                            .edit_message(&self.http, mid, edit)
                             .await
-                        }
-                    }
-                    None => {
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if reused {
+                        Some(mid)
+                    } else {
+                        let _ = self.http.delete_message(text_channel, mid, None).await;
                         Self::send_panel(
                             &self.http,
                             &self.state,
@@ -504,7 +487,25 @@ impl PlayerEngine {
                         .await
                     }
                 }
-            };
+                None => {
+                    Self::send_panel(
+                        &self.http,
+                        &self.state,
+                        self.bot,
+                        guild_id.get(),
+                        text_channel,
+                        None,
+                        seek_secs as f64,
+                        false,
+                    )
+                    .await
+                }
+            }
+        };
+        // Commit sob lock curto (sem I/O dentro).
+        {
+            let live = Self::live_guard();
+            let mut live = live.lock().await;
             live.insert(
                 guild_id.get(),
                 LivePlayback {
@@ -1436,10 +1437,16 @@ impl PlayerEngine {
         });
     }
 
-    async fn stop_live(&self, guild_id: GuildId) {
+    /// Item 3: remove o `LivePlayback` do mapa sob lock curto e devolve.
+    /// O `kill_now` (lento, até 3 s) roda FORA do lock global, em `stop_live`.
+    async fn take_live(&self, guild_id: GuildId) -> Option<LivePlayback> {
         let live = Self::live_guard();
         let mut live = live.lock().await;
-        if let Some(mut l) = live.remove(&guild_id.get()) {
+        live.remove(&guild_id.get())
+    }
+
+    async fn stop_live(&self, guild_id: GuildId) {
+        if let Some(mut l) = self.take_live(guild_id).await {
             let _ = l.handle.stop();
             // Guarda o painel para a próxima faixa editar (não duplicar embed).
             if let Some(mid) = l.panel_message {
@@ -1448,6 +1455,7 @@ impl PlayerEngine {
                     .await
                     .insert(guild_id.get(), (l.panel_channel, mid));
             }
+            // kill_now (lento) roda SEM o lock global do live.
             l.guard.kill_now().await;
         }
     }
@@ -1526,5 +1534,28 @@ mod tests {
         assert!(should_restart_watchdog(false, false, 25.0));
         // Tocando, não pausada, 5 s: saudável, não reinicia.
         assert!(!should_restart_watchdog(true, false, 5.0));
+    }
+
+    /// Item 3: `take_live` devolve o lock global livre (não segura através do
+    /// kill lento). Sem mock de ChildGuard: só prova que o lock está livre.
+    #[tokio::test]
+    async fn take_live_releases_lock_before_returning() {
+        use serenity::model::id::GuildId;
+        let eng = PlayerEngine::new(
+            BotId::Myst1,
+            songbird::Songbird::serenity(),
+            Arc::new(serenity::http::Http::new("x")),
+            PlaybackState::new(),
+        );
+        // Guild sem live: None.
+        assert!(eng.take_live(GuildId::new(1)).await.is_none());
+        // Lock global livre imediatamente após take_live devolver.
+        let live = PlayerEngine::live_guard();
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            live.lock(),
+        )
+        .await
+        .expect("lock do live preso após take_live");
     }
 }
