@@ -46,9 +46,7 @@ const PREFETCH_URL_TTL_SECS: u64 = 21_600;
 const PREFETCH_TRIGGER_SECS: u64 = 600;
 
 /// Item 2 (teste): conta quantos `start_current` passaram da checagem de geração.
-#[cfg(test)]
-static START_CURRENT_PASSED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// (movido para `PlayerEngine.start_current_passed` — por instância, não global)
 
 #[derive(Clone)]
 struct Prefetched {
@@ -147,6 +145,10 @@ pub struct PlayerEngine {
     state: PlaybackState,
     autoplay_fill: Mutex<HashMap<u64, AutoplayFill>>,
     guild_locks: GuildLocks,
+    /// Item 2 (teste): conta `start_current` que passaram da checagem de geração.
+    /// Por instância (não global) para não contaminar testes paralelos.
+    #[cfg(test)]
+    start_current_passed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl PlayerEngine {
@@ -164,6 +166,8 @@ impl PlayerEngine {
             state,
             autoplay_fill: Mutex::new(HashMap::new()),
             guild_locks: GuildLocks::new(),
+            #[cfg(test)]
+            start_current_passed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -332,7 +336,8 @@ impl PlayerEngine {
             return Ok(());
         }
         #[cfg(test)]
-        START_CURRENT_PASSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.start_current_passed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // 1) Join + resolve em paralelo. Prefetch aproveita URL já resolvida.
         let t_join = Instant::now();
@@ -1841,7 +1846,6 @@ mod tests {
     #[tokio::test]
     async fn concurrent_restart_with_fx_single_effective() {
         use serenity::model::id::GuildId;
-        START_CURRENT_PASSED.store(0, std::sync::atomic::Ordering::SeqCst);
         let eng = PlayerEngine::new(
             BotId::Myst1,
             songbird::Songbird::serenity(),
@@ -1895,7 +1899,9 @@ mod tests {
         })
         .await
         .expect("start_current concorrente travou");
-        let passed = START_CURRENT_PASSED.load(std::sync::atomic::Ordering::SeqCst);
+        let passed = eng
+            .start_current_passed
+            .load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             passed, 1,
             "só um start_current pode passar da checagem de geração (passou={passed})"
