@@ -118,6 +118,9 @@ enum DbCommand {
 #[derive(Debug, Clone)]
 pub struct Db {
     tx: Sender<DbCommand>,
+    /// JoinHandle do ator (compartilhado; usado só em teste para join real).
+    #[allow(dead_code)]
+    handle: std::sync::Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl Db {
@@ -136,7 +139,7 @@ impl Db {
         let path = path.to_path_buf();
         // `ready` propaga erro de abertura/schema antes de devolver o handle.
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("mystmusic-db".to_string())
             .spawn(move || {
                 let conn = match Connection::open(&path) {
@@ -315,7 +318,21 @@ impl Db {
         ready_rx
             .recv()
             .context("thread do banco morreu na inicialização")??;
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            handle: std::sync::Arc::new(std::sync::Mutex::new(Some(handle))),
+        })
+    }
+
+    /// Item 1 (teste): dropa o sender e espera o ator encerrar (join real),
+    /// sem dormir. Consome `self` — use quando não houver outros clones.
+    #[cfg(test)]
+    pub fn join_actor(self) {
+        drop(self.tx);
+        let h = self.handle.lock().unwrap().take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
     }
 
     /// Quantas das 3 tabelas esperadas existem. Deve ser 3.
@@ -512,10 +529,9 @@ mod tests {
         let p = dir.join("t.db");
         {
             let _db = Db::open(&p).unwrap();
+            // Espera o ator encerrar de verdade (join) antes de reabrir.
+            _db.join_actor();
         }
-        // Dá tempo do ator do 1º Db encerrar a thread (canal fechou) antes
-        // de reabrir o mesmo arquivo — evita corrida no WAL/Connection.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let db = Db::open(&p).unwrap();
         assert_eq!(db.table_count().await.unwrap(), 3);
         std::fs::remove_dir_all(&dir).ok();

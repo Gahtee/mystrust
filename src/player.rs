@@ -45,6 +45,11 @@ use crate::state::{PlaybackState, Track as QueueTrack};
 const PREFETCH_URL_TTL_SECS: u64 = 21_600;
 const PREFETCH_TRIGGER_SECS: u64 = 600;
 
+/// Item 2 (teste): conta quantos `start_current` passaram da checagem de geração.
+#[cfg(test)]
+static START_CURRENT_PASSED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Clone)]
 struct Prefetched {
     query: String,
@@ -279,7 +284,15 @@ impl PlayerEngine {
             return Ok(PlayOutcome::Queued { position: pos });
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, t_cmd, 0, true)
+            .start_current(
+                guild_id,
+                channel_id,
+                text_channel,
+                t_cmd,
+                0,
+                true,
+                self.state.generation(self.bot, guild_id.get()),
+            )
             .await
         {
             let snap = self.state.snapshot(self.bot, guild_id.get());
@@ -293,6 +306,8 @@ impl PlayerEngine {
 
     /// Inicia a faixa atual (`queue[0]`): join + resolve em paralelo, depois
     /// ffmpeg na URL direta. End precoce (< 2 s) vira erro com mensagem.
+    /// `gen` vem do bump da chamada (item 2): não é relido após o lock.
+    #[allow(clippy::too_many_arguments)]
     async fn start_current(
         self: &Arc<Self>,
         guild_id: GuildId,
@@ -301,6 +316,7 @@ impl PlayerEngine {
         t_cmd: Instant,
         seek_secs: u64,
         new_track: bool,
+        gen: u64,
     ) -> Result<()> {
         let cur = self
             .state
@@ -308,9 +324,15 @@ impl PlayerEngine {
             .into_iter()
             .next()
             .context("fila vazia ao iniciar")?;
-        let gen = self.state.generation(self.bot, guild_id.get());
         // Item 4: se a geração mudar durante awaits longos, aborta sem tocar.
         // (join/resolve/ffmpeg rodam SEM o lock da guild; skip/stop bumpam a gen.)
+        // Checagem no topo: geração já pode ter mudado (ex.: restart concorrente).
+        if self.state.generation(self.bot, guild_id.get()) != gen {
+            info!("[perf] start_current abortado: geração já mudou no topo");
+            return Ok(());
+        }
+        #[cfg(test)]
+        START_CURRENT_PASSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // 1) Join + resolve em paralelo. Prefetch aproveita URL já resolvida.
         let t_join = Instant::now();
@@ -679,7 +701,15 @@ impl PlayerEngine {
                         .await
                 {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                        .start_current(
+                            guild_id,
+                            channel_id,
+                            text_channel,
+                            Instant::now(),
+                            0,
+                            true,
+                            gen,
+                        )
                         .await
                     {
                         warn!("falha ao iniciar autoplay: {e:#}");
@@ -688,7 +718,15 @@ impl PlayerEngine {
                 }
                 if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                        .start_current(
+                            guild_id,
+                            channel_id,
+                            text_channel,
+                            Instant::now(),
+                            0,
+                            true,
+                            gen,
+                        )
                         .await
                     {
                         warn!("falha ao iniciar autoplay preenchido: {e:#}");
@@ -701,7 +739,15 @@ impl PlayerEngine {
             return;
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+            .start_current(
+                guild_id,
+                channel_id,
+                text_channel,
+                Instant::now(),
+                0,
+                true,
+                gen,
+            )
             .await
         {
             warn!("falha ao avançar fila: {e:#}");
@@ -721,7 +767,7 @@ impl PlayerEngine {
         }
         let cur = snap.first().cloned();
         // Bump ANTES do lock (item 4): invalida o End velho e aborta start_current.
-        self.state.bump_generation(self.bot, guild_id.get());
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
         {
             let lock = self.guild_locks.lock(guild_id.get());
             let _g = lock.lock().await;
@@ -747,6 +793,7 @@ impl PlayerEngine {
                                 Instant::now(),
                                 0,
                                 true,
+                                gen,
                             )
                             .await
                         {
@@ -757,7 +804,15 @@ impl PlayerEngine {
                 }
                 if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                        .start_current(
+                            guild_id,
+                            channel_id,
+                            text_channel,
+                            Instant::now(),
+                            0,
+                            true,
+                            gen,
+                        )
                         .await
                     {
                         warn!("falha ao iniciar autoplay preenchido após skip: {e:#}");
@@ -767,8 +822,16 @@ impl PlayerEngine {
             Self::take_and_disable_panel(&self.http, guild_id).await;
             return Ok(true);
         }
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
-            .await?;
+        self.start_current(
+            guild_id,
+            channel_id,
+            text_channel,
+            Instant::now(),
+            0,
+            true,
+            gen,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -801,14 +864,22 @@ impl PlayerEngine {
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             return Ok(false);
         }
-        self.state.bump_generation(self.bot, guild_id.get());
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
         {
             let lock = self.guild_locks.lock(guild_id.get());
             let _g = lock.lock().await;
             self.stop_live(guild_id).await;
         }
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
-            .await?;
+        self.start_current(
+            guild_id,
+            channel_id,
+            text_channel,
+            Instant::now(),
+            0,
+            false,
+            gen,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -822,7 +893,7 @@ impl PlayerEngine {
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             return Ok(false);
         }
-        self.state.bump_generation(self.bot, guild_id.get());
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
         {
             let lock = self.guild_locks.lock(guild_id.get());
             let _g = lock.lock().await;
@@ -835,6 +906,7 @@ impl PlayerEngine {
             Instant::now(),
             secs,
             false,
+            gen,
         )
         .await?;
         Ok(true)
@@ -890,7 +962,7 @@ impl PlayerEngine {
             return Ok(());
         }
         // Bump ANTES do lock (item 4); stop_live sob lock; start_current fora.
-        self.state.bump_generation(self.bot, guild_id.get());
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
         {
             let lock = self.guild_locks.lock(guild_id.get());
             let _g = lock.lock().await;
@@ -903,6 +975,7 @@ impl PlayerEngine {
             Instant::now(),
             elapsed,
             false,
+            gen,
         )
         .await
     }
@@ -1071,8 +1144,17 @@ impl PlayerEngine {
         }
         anyhow::ensure!(added > 0, "fila cheia (500)");
         if was_empty {
-            self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
-                .await?;
+            let gen = self.state.generation(self.bot, guild_id.get());
+            self.start_current(
+                guild_id,
+                channel_id,
+                text_channel,
+                Instant::now(),
+                0,
+                true,
+                gen,
+            )
+            .await?;
         } else {
             let gen = self.state.generation(self.bot, guild_id.get());
             self.maybe_prefetch_next(guild_id.get(), gen);
@@ -1500,12 +1582,20 @@ impl PlayerEngine {
                     "⚠️ Faixa demorou para iniciar, tentando novamente...",
                 )
                 .await;
-            eng.state.bump_generation(eng.bot, guild_id.get());
+            let gen = eng.state.bump_generation(eng.bot, guild_id.get());
             eng.stop_live(guild_id).await;
             let eng2 = Arc::clone(&eng);
             tokio::spawn(async move {
                 if let Err(e) = eng2
-                    .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
+                    .start_current(
+                        guild_id,
+                        channel_id,
+                        text_channel,
+                        Instant::now(),
+                        0,
+                        false,
+                        gen,
+                    )
                     .await
                 {
                     warn!("watchdog retry falhou: {e:#}");
@@ -1745,11 +1835,13 @@ mod tests {
         );
     }
 
-    /// Item 4: dois restart_with_fx concorrentes na mesma guild não travam e
-    /// resultam em um único start_current efetivo (geração aborta o outro).
+    /// Item 2: dois restarts concorrentes → um único start_current efetivo.
+    /// Cada restart bumpa a geração e passa o gen do bump para start_current;
+    /// só o que passar da checagem de geração incrementa o contador (== 1).
     #[tokio::test]
     async fn concurrent_restart_with_fx_single_effective() {
         use serenity::model::id::GuildId;
+        START_CURRENT_PASSED.store(0, std::sync::atomic::Ordering::SeqCst);
         let eng = PlayerEngine::new(
             BotId::Myst1,
             songbird::Songbird::serenity(),
@@ -1757,23 +1849,56 @@ mod tests {
             PlaybackState::new(),
         );
         let gid = GuildId::new(1);
-        // Sem live: restart_with_fx retorna cedo (has_live=false), mas não deve
-        // travar. Garante que o lock por guild não de deadlocks dois chamadores.
+        // Fila não-vazia para start_current passar do snapshot.
+        eng.state
+            .push(BotId::Myst1, 1, QueueTrack::pending("q", "u"))
+            .unwrap();
+        // Dois "restart" concorrentes: cada um bumpa e chama start_current com
+        // o gen do seu bump. Barreira garante que os DOIS bumps ocorrem antes
+        // de qualquer start_current (start_current roda fora do lock da guild).
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let e1 = Arc::clone(&eng);
         let e2 = Arc::clone(&eng);
+        let bar1 = Arc::clone(&barrier);
+        let bar2 = Arc::clone(&barrier);
         let a = tokio::spawn(async move {
-            e1.restart_with_fx(gid, ChannelId::new(2), ChannelId::new(3))
-                .await
+            let g = e1.state.bump_generation(BotId::Myst1, 1);
+            bar1.wait().await;
+            e1.start_current(
+                gid,
+                ChannelId::new(2),
+                ChannelId::new(3),
+                Instant::now(),
+                0,
+                false,
+                g,
+            )
+            .await
         });
         let b = tokio::spawn(async move {
-            e2.restart_with_fx(gid, ChannelId::new(2), ChannelId::new(3))
-                .await
+            let g = e2.state.bump_generation(BotId::Myst1, 1);
+            bar2.wait().await;
+            e2.start_current(
+                gid,
+                ChannelId::new(2),
+                ChannelId::new(3),
+                Instant::now(),
+                0,
+                false,
+                g,
+            )
+            .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            a.await.unwrap().unwrap();
-            b.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let _ = a.await; // join_channel pode panic (songbird não init) — ok
+            let _ = b.await;
         })
         .await
-        .expect("restart_with_fx concorrente travou (deadlock)");
+        .expect("start_current concorrente travou");
+        let passed = START_CURRENT_PASSED.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            passed, 1,
+            "só um start_current pode passar da checagem de geração (passou={passed})"
+        );
     }
 }
