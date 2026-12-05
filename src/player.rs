@@ -78,6 +78,16 @@ struct LivePlayback {
 /// dispara End — sem este guarda, o bot sairia do canal em silêncio.
 pub const MIN_PLAY_SECONDS: f64 = 2.0;
 
+/// Decide se o watchdog deve reiniciar a faixa (não iniciou em 20 s).
+/// Pura para teste. `paused=true` → NÃO reinicia (item 5: pausar não é travar).
+#[must_use]
+pub fn should_restart_watchdog(playing: bool, paused: bool, elapsed_secs: f64) -> bool {
+    if paused {
+        return false;
+    }
+    !(playing && elapsed_secs >= MIN_PLAY_SECONDS)
+}
+
 /// Decide se um End é erro: terminou antes de `MIN_PLAY_SECONDS` mas a faixa
 /// deveria durar mais (ou tem duração desconhecida e mal começou).
 /// Função pura para teste unitário.
@@ -1386,11 +1396,11 @@ impl PlayerEngine {
             if eng.state.generation(eng.bot, guild_id.get()) != gen {
                 return;
             }
-            let (handle, started_wall) = {
+            let (handle, started_wall, paused) = {
                 let live = Self::live_guard();
                 let live = live.lock().await;
                 match live.get(&guild_id.get()).filter(|l| l.generation == gen) {
-                    Some(l) => (l.handle.clone(), l.started_wall),
+                    Some(l) => (l.handle.clone(), l.started_wall, l.paused_at.is_some()),
                     None => return,
                 }
             };
@@ -1398,7 +1408,7 @@ impl PlayerEngine {
                 handle.get_info().await.map(|i| i.playing),
                 Ok(songbird::tracks::PlayMode::Play)
             );
-            if playing && started_wall.elapsed() >= std::time::Duration::from_secs(2) {
+            if !should_restart_watchdog(playing, paused, started_wall.elapsed().as_secs_f64()) {
                 return;
             }
             warn!(
@@ -1503,5 +1513,18 @@ mod tests {
         assert!(is_premature_end(0.8, None));
         // Passou de 2 s mesmo sem duração conhecida: fim natural.
         assert!(!is_premature_end(3.0, None));
+    }
+
+    /// Item 5: watchdog NÃO deve reiniciar faixa pausada.
+    #[test]
+    fn watchdog_respects_pause() {
+        // Pausada há 25 s: não reinicia.
+        assert!(!should_restart_watchdog(false, true, 25.0));
+        // Tocando e pausada: não reinicia.
+        assert!(!should_restart_watchdog(true, true, 25.0));
+        // Não tocando, não pausada, 25 s: reinicia.
+        assert!(should_restart_watchdog(false, false, 25.0));
+        // Tocando, não pausada, 5 s: saudável, não reinicia.
+        assert!(!should_restart_watchdog(true, false, 5.0));
     }
 }
