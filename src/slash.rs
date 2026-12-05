@@ -679,6 +679,7 @@ pub async fn handle(ctx: &serenity::client::Context, cmd: &CommandInteraction) -
         "bass" => {
             let val = opt_f64(cmd, "valor").unwrap_or(6.0) as f32;
             let db = engine.set_bass(guild_id, val).await;
+            engine.update_panel_for_guild(guild_id).await;
             let embed = ui::status_embed("🎚️ Bass", &format!("{db:.1} dB"));
             cmd.create_response(
                 &ctx.http,
@@ -703,6 +704,7 @@ pub async fn handle(ctx: &serenity::client::Context, cmd: &CommandInteraction) -
                 .await
             {
                 Ok(r) => {
+                    engine.update_panel_for_guild(guild_id).await;
                     let embed = ui::status_embed("⚡ Nightcore", &format!("{r:.2}x"));
                     cmd.create_response(
                         &ctx.http,
@@ -1102,10 +1104,9 @@ async fn bot_voice_channel(
     ctx: &serenity::client::Context,
     guild_id: GuildId,
 ) -> Option<serenity::model::id::ChannelId> {
-    let sb = songbird::get(ctx).await?;
-    let call = sb.get(guild_id)?;
-    let guard = call.try_lock().ok()?;
-    guard
-        .current_channel()
-        .map(|sc| serenity::model::id::ChannelId::new(sc.0.get()))
+    // Item (e): cache de voice states (mesma fonte do /play), sem lock do Call.
+    let bot_id = ctx.cache.current_user().id;
+    ctx.cache
+        .guild(guild_id)
+        .and_then(|g| g.voice_states.get(&bot_id).and_then(|v| v.channel_id))
 }

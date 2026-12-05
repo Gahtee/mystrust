@@ -18,7 +18,7 @@ use songbird::input::RawAdapter;
 use songbird::tracks::{Track, TrackHandle};
 use songbird::{EventHandler as SongbirdEventHandler, Songbird};
 use tokio::sync::{Mutex, Semaphore};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Semáforo de resolução: UM yt-dlp por vez por processo (o Pi satura com o
 /// challenge a 175% CPU; 2+ simultâneos degradam todos). `acquire` com o
@@ -44,9 +44,6 @@ use crate::state::{PlaybackState, Track as QueueTrack};
 // Prefetch conservador: 10min antes do fim (ou logo no início para faixas curtas).
 const PREFETCH_URL_TTL_SECS: u64 = 21_600;
 const PREFETCH_TRIGGER_SECS: u64 = 600;
-
-/// Item 2 (teste): conta quantos `start_current` passaram da checagem de geração.
-/// (movido para `PlayerEngine.start_current_passed` — por instância, não global)
 
 #[derive(Clone)]
 struct Prefetched {
@@ -667,13 +664,23 @@ impl PlayerEngine {
             };
             self.stop_live(guild_id).await;
             let premature = is_premature_end(elapsed.as_secs_f64(), expected);
+            let loop_on = self.state.loop_enabled(self.bot, guild_id.get());
             if premature {
                 self.state.pop_front(self.bot, guild_id.get());
-            } else if self.state.loop_enabled(self.bot, guild_id.get()) {
+            } else if loop_on {
                 // loop: mantém queue[0]
             } else {
                 self.state.pop_front(self.bot, guild_id.get());
             }
+            debug!(
+                bot = self.bot.name(),
+                guild = guild_id.get(),
+                gen,
+                premature,
+                loop = loop_on,
+                queue_len = self.state.snapshot(self.bot, guild_id.get()).len(),
+                "on_track_end: decisão (loop/avançar/fim precoce)"
+            );
             (elapsed, title, expected, cur_query, cur_url, premature)
         }; // _g drop → lock da guild liberado antes de start_current
         if premature {
@@ -768,9 +775,21 @@ impl PlayerEngine {
     ) -> Result<bool> {
         let snap = self.state.snapshot(self.bot, guild_id.get());
         if snap.is_empty() {
+            debug!(bot = self.bot.name(), guild = guild_id.get(), "skip: fila vazia");
             return Ok(false);
         }
         let cur = snap.first().cloned();
+        let gen_before = self.state.generation(self.bot, guild_id.get());
+        debug!(
+            bot = self.bot.name(),
+            guild = guild_id.get(),
+            gen_before,
+            loop = self.state.loop_enabled(self.bot, guild_id.get()),
+            queue_len = snap.len(),
+            current = cur.as_ref().map(|t| t.title.as_str()).unwrap_or(""),
+            next = snap.get(1).map(|t| t.title.as_str()).unwrap_or(""),
+            "skip: início"
+        );
         // Bump ANTES do lock (item 4): invalida o End velho e aborta start_current.
         let gen = self.state.bump_generation(self.bot, guild_id.get());
         {
@@ -779,6 +798,13 @@ impl PlayerEngine {
             self.stop_live(guild_id).await;
             self.state.pop_front(self.bot, guild_id.get());
         }
+        debug!(
+            bot = self.bot.name(),
+            guild = guild_id.get(),
+            gen_after = gen,
+            queue_len = self.state.snapshot(self.bot, guild_id.get()).len(),
+            "skip: após pop_front"
+        );
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             if self.state.autoplay_enabled(self.bot, guild_id.get()) {
                 self.wait_autoplay_fill(guild_id, std::time::Duration::from_secs(30))
