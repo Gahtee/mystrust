@@ -488,9 +488,19 @@ impl Db {
 mod tests {
     use super::*;
 
+    /// Diretório temporário único por teste (nanos) — evita colisão entre
+    /// testes paralelos e entre execuções (item 9 do ANALISE.md).
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mystmusic-{tag}-{nanos}"))
+    }
+
     #[tokio::test]
     async fn schema_creates_three_tables() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test-{}", std::process::id()));
+        let dir = unique_dir("schema");
         let db = Db::open(&dir.join("t.db")).unwrap();
         assert_eq!(db.table_count().await.unwrap(), 3);
         std::fs::remove_dir_all(&dir).ok();
@@ -498,11 +508,14 @@ mod tests {
 
     #[tokio::test]
     async fn reopens_existing_db_without_reset() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test2-{}", std::process::id()));
+        let dir = unique_dir("reopen");
         let p = dir.join("t.db");
         {
             let _db = Db::open(&p).unwrap();
         }
+        // Dá tempo do ator do 1º Db encerrar a thread (canal fechou) antes
+        // de reabrir o mesmo arquivo — evita corrida no WAL/Connection.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let db = Db::open(&p).unwrap();
         assert_eq!(db.table_count().await.unwrap(), 3);
         std::fs::remove_dir_all(&dir).ok();
@@ -510,7 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_log_round_trip() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test3-{}", std::process::id()));
+        let dir = unique_dir("roundtrip");
         let db = Db::open(&dir.join("t.db")).unwrap();
         db.log_play(PlayLog {
             guild_id: "1".into(),
@@ -533,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_includes_started_and_success_excludes_failed() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test4-{}", std::process::id()));
+        let dir = unique_dir("history");
         let db = Db::open(&dir.join("t.db")).unwrap();
         for (q, st) in [
             ("started", "STARTED"),

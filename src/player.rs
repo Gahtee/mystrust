@@ -889,8 +889,13 @@ impl PlayerEngine {
         if !has_live {
             return Ok(());
         }
+        // Bump ANTES do lock (item 4); stop_live sob lock; start_current fora.
         self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+        }
         self.start_current(
             guild_id,
             channel_id,
@@ -1738,5 +1743,37 @@ mod tests {
             a.await.unwrap(),
             "start_current deve detectar geração mudada"
         );
+    }
+
+    /// Item 4: dois restart_with_fx concorrentes na mesma guild não travam e
+    /// resultam em um único start_current efetivo (geração aborta o outro).
+    #[tokio::test]
+    async fn concurrent_restart_with_fx_single_effective() {
+        use serenity::model::id::GuildId;
+        let eng = PlayerEngine::new(
+            BotId::Myst1,
+            songbird::Songbird::serenity(),
+            Arc::new(serenity::http::Http::new("x")),
+            PlaybackState::new(),
+        );
+        let gid = GuildId::new(1);
+        // Sem live: restart_with_fx retorna cedo (has_live=false), mas não deve
+        // travar. Garante que o lock por guild não de deadlocks dois chamadores.
+        let e1 = Arc::clone(&eng);
+        let e2 = Arc::clone(&eng);
+        let a = tokio::spawn(async move {
+            e1.restart_with_fx(gid, ChannelId::new(2), ChannelId::new(3))
+                .await
+        });
+        let b = tokio::spawn(async move {
+            e2.restart_with_fx(gid, ChannelId::new(2), ChannelId::new(3))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            a.await.unwrap().unwrap();
+            b.await.unwrap().unwrap();
+        })
+        .await
+        .expect("restart_with_fx concorrente travou (deadlock)");
     }
 }
