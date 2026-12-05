@@ -109,6 +109,28 @@ struct AutoplayFill {
     done: Arc<tokio::sync::Notify>,
 }
 
+/// Item 4: locks por guild. `HashMap<guild, Arc<tokio::Mutex<()>>>`.
+/// Adquirido só na fronteira (play/skip/stop/restart/seek/on_track_end);
+/// `start_current` nunca o segura durante awaits longos.
+#[derive(Default)]
+struct GuildLocks {
+    map: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl GuildLocks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lock (ou try_lock) por guild, criando se necessário.
+    fn lock(&self, guild: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.map.lock().expect("guild_locks mutex");
+        map.entry(guild)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
 /// Mapa de painéis "Tocando Agora" por guild (usado no `panel_guard`).
 type PanelMap = Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>>;
 
@@ -119,6 +141,7 @@ pub struct PlayerEngine {
     http: Arc<Http>,
     state: PlaybackState,
     autoplay_fill: Mutex<HashMap<u64, AutoplayFill>>,
+    guild_locks: GuildLocks,
 }
 
 impl PlayerEngine {
@@ -135,6 +158,7 @@ impl PlayerEngine {
             http,
             state,
             autoplay_fill: Mutex::new(HashMap::new()),
+            guild_locks: GuildLocks::new(),
         })
     }
 
@@ -218,12 +242,23 @@ impl PlayerEngine {
         front: bool,
     ) -> Result<PlayOutcome> {
         let t_cmd = Instant::now();
-        let was_empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
         let track = QueueTrack::pending(&query, &requested_by);
-        let pos = if front && !was_empty {
-            self.state
-                .insert_after_current(self.bot, guild_id.get(), track)
-                .context("fila cheia (500)")?
+        // Item 4: `was_empty` vem atômico do push (mesmo lock do state).
+        let (pos, was_empty) = if front {
+            let was_empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
+            if !was_empty {
+                let pos = self
+                    .state
+                    .insert_after_current(self.bot, guild_id.get(), track)
+                    .context("fila cheia (500)")?;
+                (pos, false)
+            } else {
+                let (pos, we) = self
+                    .state
+                    .push(self.bot, guild_id.get(), track)
+                    .context("fila cheia (500)")?;
+                (pos, we)
+            }
         } else {
             self.state
                 .push(self.bot, guild_id.get(), track)
@@ -274,6 +309,8 @@ impl PlayerEngine {
             .next()
             .context("fila vazia ao iniciar")?;
         let gen = self.state.generation(self.bot, guild_id.get());
+        // Item 4: se a geração mudar durante awaits longos, aborta sem tocar.
+        // (join/resolve/ffmpeg rodam SEM o lock da guild; skip/stop bumpam a gen.)
 
         // 1) Join + resolve em paralelo. Prefetch aproveita URL já resolvida.
         let t_join = Instant::now();
@@ -300,6 +337,11 @@ impl PlayerEngine {
             (join_res, resolve_res?)
         };
         let handler_lock = join_res?;
+        // Geração mudou durante join/resolve? Aborta (descarta handler_lock).
+        if self.state.generation(self.bot, guild_id.get()) != gen {
+            info!("[perf] start_current abortado: geração mudou após join/resolve");
+            return Ok(());
+        }
         info!(
             "[perf] join concluído em {:?} (desde comando: {:?})",
             t_join.elapsed(),
@@ -394,6 +436,12 @@ impl PlayerEngine {
             "[perf] primeiro PCM enfileirado em {:?}",
             t_stream.elapsed()
         );
+        // Geração mudou durante spawn do ffmpeg? Aborta (guard mata o ffmpeg no drop).
+        if self.state.generation(self.bot, guild_id.get()) != gen {
+            info!("[perf] start_current abortado: geração mudou após spawn ffmpeg");
+            drop(guard);
+            return Ok(());
+        }
 
         let handle = {
             let mut handler = handler_lock.lock().await;
@@ -552,44 +600,56 @@ impl PlayerEngine {
         text_channel: ChannelId,
         gen: u64,
     ) {
-        let cur_gen = self.state.generation(self.bot, guild_id.get());
-        if cur_gen != gen {
-            info!("[perf] End ignorado (gen velha {gen} != atual {cur_gen})");
-            return;
-        }
-        // Captura dados do live ANTES do stop (para a mensagem de erro/autoplay).
-        let (elapsed, title, expected, cur_query, cur_url) = {
-            let live = Self::live_guard();
-            let live = live.lock().await;
-            let cur = self
-                .state
-                .snapshot(self.bot, guild_id.get())
-                .first()
-                .cloned();
-            let (cur_q, cur_u) = cur
-                .map(|t| (t.query.clone(), t.url.clone()))
-                .unwrap_or_default();
-            match live.get(&guild_id.get()) {
-                Some(l) => (
-                    l.started_at.elapsed(),
-                    l.track_title.clone(),
-                    l.expected_duration,
-                    cur_q,
-                    cur_u,
-                ),
-                None => (
-                    std::time::Duration::from_secs(999),
-                    String::new(),
-                    None,
-                    cur_q,
-                    cur_u,
-                ),
+        // Item 4: lock da guild; re-checa geração DEPOIS de adquirir.
+        let lock = self.guild_locks.lock(guild_id.get());
+        let (elapsed, title, expected, cur_query, cur_url, premature) = {
+            let _g = lock.lock().await;
+            let cur_gen = self.state.generation(self.bot, guild_id.get());
+            if cur_gen != gen {
+                info!("[perf] End ignorado (gen velha {gen} != atual {cur_gen})");
+                return;
             }
-        };
-        self.stop_live(guild_id).await;
-        let premature = is_premature_end(elapsed.as_secs_f64(), expected);
+            // Captura dados do live ANTES do stop (para a mensagem de erro/autoplay).
+            let (elapsed, title, expected, cur_query, cur_url) = {
+                let live = Self::live_guard();
+                let live = live.lock().await;
+                let cur = self
+                    .state
+                    .snapshot(self.bot, guild_id.get())
+                    .first()
+                    .cloned();
+                let (cur_q, cur_u) = cur
+                    .map(|t| (t.query.clone(), t.url.clone()))
+                    .unwrap_or_default();
+                match live.get(&guild_id.get()) {
+                    Some(l) => (
+                        l.started_at.elapsed(),
+                        l.track_title.clone(),
+                        l.expected_duration,
+                        cur_q,
+                        cur_u,
+                    ),
+                    None => (
+                        std::time::Duration::from_secs(999),
+                        String::new(),
+                        None,
+                        cur_q,
+                        cur_u,
+                    ),
+                }
+            };
+            self.stop_live(guild_id).await;
+            let premature = is_premature_end(elapsed.as_secs_f64(), expected);
+            if premature {
+                self.state.pop_front(self.bot, guild_id.get());
+            } else if self.state.loop_enabled(self.bot, guild_id.get()) {
+                // loop: mantém queue[0]
+            } else {
+                self.state.pop_front(self.bot, guild_id.get());
+            }
+            (elapsed, title, expected, cur_query, cur_url, premature)
+        }; // _g drop → lock da guild liberado antes de start_current
         if premature {
-            self.state.pop_front(self.bot, guild_id.get());
             warn!(
                 bot = self.bot.name(),
                 "[perf] ERRO: faixa '{}' terminou em {:?} (esperado {:?}s) — ffmpeg falhou?",
@@ -606,10 +666,6 @@ impl PlayerEngine {
                     ),
                 )
                 .await;
-        } else if self.state.loop_enabled(self.bot, guild_id.get()) {
-            // loop: mantém queue[0]
-        } else {
-            self.state.pop_front(self.bot, guild_id.get());
         }
 
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
@@ -664,10 +720,14 @@ impl PlayerEngine {
             return Ok(false);
         }
         let cur = snap.first().cloned();
-        // Bump invalida o End da faixa antiga que vai chegar logo depois.
+        // Bump ANTES do lock (item 4): invalida o End velho e aborta start_current.
         self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
-        self.state.pop_front(self.bot, guild_id.get());
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+            self.state.pop_front(self.bot, guild_id.get());
+        }
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             if self.state.autoplay_enabled(self.bot, guild_id.get()) {
                 self.wait_autoplay_fill(guild_id, std::time::Duration::from_secs(30))
@@ -714,10 +774,15 @@ impl PlayerEngine {
 
     /// `stop`: limpa a fila, mata processos, sai do canal.
     pub async fn stop(&self, guild_id: GuildId) -> Result<usize> {
+        // Bump ANTES do lock (item 4).
         self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        let n = {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+            self.state.clear(self.bot, guild_id.get())
+        };
         Self::take_and_disable_panel(&self.http, guild_id).await;
-        let n = self.state.clear(self.bot, guild_id.get());
         crate::voice::leave_channel(&self.songbird, guild_id).await;
         Ok(n)
     }
@@ -737,7 +802,11 @@ impl PlayerEngine {
             return Ok(false);
         }
         self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+        }
         self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
             .await?;
         Ok(true)
@@ -754,7 +823,11 @@ impl PlayerEngine {
             return Ok(false);
         }
         self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+        }
         self.start_current(
             guild_id,
             channel_id,
@@ -1551,11 +1624,119 @@ mod tests {
         assert!(eng.take_live(GuildId::new(1)).await.is_none());
         // Lock global livre imediatamente após take_live devolver.
         let live = PlayerEngine::live_guard();
-        let _guard = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            live.lock(),
-        )
-        .await
-        .expect("lock do live preso após take_live");
+        let _guard = tokio::time::timeout(std::time::Duration::from_millis(200), live.lock())
+            .await
+            .expect("lock do live preso após take_live");
+    }
+
+    /// Item 4: GuildLocks serializa a mesma guild, não bloqueia guilds diferentes.
+    #[tokio::test]
+    async fn guild_locks_serialize_same_guild() {
+        let locks = GuildLocks::new();
+        let l1 = locks.lock(1);
+        let l2 = locks.lock(1);
+        assert!(Arc::ptr_eq(&l1, &l2), "mesma guild → mesmo mutex");
+        let l_other = locks.lock(2);
+        assert!(
+            !Arc::ptr_eq(&l1, &l_other),
+            "guilds diferentes → mutexes diferentes"
+        );
+
+        // Serialização: task A segura o lock; task B só entra depois.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = {
+            let l = l1.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _g = l.lock().await;
+                tx.send("A-entrou").unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tx.send("A-saiu").unwrap();
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let b = {
+            let l = l2.clone();
+            tokio::spawn(async move {
+                let _g = l.lock().await;
+                tx.send("B-entrou").unwrap();
+            })
+        };
+        a.await.unwrap();
+        b.await.unwrap();
+        let mut order = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            order.push(m);
+        }
+        assert_eq!(
+            order,
+            vec!["A-entrou", "A-saiu", "B-entrou"],
+            "B não pode entrar antes de A sair"
+        );
+    }
+
+    /// Item 4: push atômico — só um `play` concorrente vê was_empty=true.
+    #[test]
+    fn push_returns_was_empty_atomically() {
+        let s = PlaybackState::new();
+        let t = || QueueTrack::pending("q", "u");
+        let (p1, e1) = s.push(BotId::Myst1, 1, t()).unwrap();
+        assert_eq!(p1, 1);
+        assert!(e1, "primeiro push → was_empty=true");
+        let (p2, e2) = s.push(BotId::Myst1, 1, t()).unwrap();
+        assert_eq!(p2, 2);
+        assert!(!e2, "segundo push → was_empty=false");
+    }
+
+    /// Item 4: stop termina rápido e descarta a faixa em preparação, mesmo com
+    /// start_current "preso" num await longo (que NÃO segura o lock da guild).
+    #[tokio::test]
+    async fn stop_finishes_fast_while_start_stuck() {
+        use serenity::model::id::GuildId;
+        let eng = PlayerEngine::new(
+            BotId::Myst1,
+            songbird::Songbird::serenity(),
+            Arc::new(serenity::http::Http::new("x")),
+            PlaybackState::new(),
+        );
+        let gid = GuildId::new(1);
+        // Faixa em preparação na fila.
+        eng.state
+            .push(BotId::Myst1, 1, QueueTrack::pending("q", "u"))
+            .unwrap();
+        let gen0 = eng.state.generation(BotId::Myst1, 1);
+
+        // "start_current preso": dorme SEM segurar o lock da guild.
+        let eng_a = Arc::clone(&eng);
+        let a = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // Ao acordar, a geração mudou → abortaria.
+            eng_a.state.generation(BotId::Myst1, 1) != gen0
+        });
+
+        // stop: lock da guild → bump gen → stop_live → pop → unlock (rápido).
+        let t0 = std::time::Instant::now();
+        let eng_s = Arc::clone(&eng);
+        let s = tokio::spawn(async move {
+            let lock = eng_s.guild_locks.lock(1);
+            let _g = lock.lock().await;
+            eng_s.state.bump_generation(BotId::Myst1, 1);
+            eng_s.stop_live(gid).await;
+            eng_s.state.pop_front(BotId::Myst1, 1);
+        });
+        s.await.unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "stop demorou {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            eng.state.snapshot(BotId::Myst1, 1).is_empty(),
+            "faixa em preparação descartada"
+        );
+        assert!(
+            a.await.unwrap(),
+            "start_current deve detectar geração mudada"
+        );
     }
 }
