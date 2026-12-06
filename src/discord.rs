@@ -1252,11 +1252,12 @@ impl Handler {
                     .await;
                 // Item (b): erro do skip vira warn + mensagem (não `let _ =`).
                 if let Err(e) = engine.skip(guild_id, vc, comp.channel_id).await {
-                    warn!(bot = self.bot.name(), guild = guild_id.get(), "btn_skip falhou: {e:#}");
-                    let _ = comp
-                        .channel_id
-                        .say(&ctx.http, format!("❌ {e:#}"))
-                        .await;
+                    warn!(
+                        bot = self.bot.name(),
+                        guild = guild_id.get(),
+                        "btn_skip falhou: {e:#}"
+                    );
+                    let _ = comp.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
                 }
             }
             "btn_stop" => {

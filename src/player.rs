@@ -775,7 +775,11 @@ impl PlayerEngine {
     ) -> Result<bool> {
         let snap = self.state.snapshot(self.bot, guild_id.get());
         if snap.is_empty() {
-            debug!(bot = self.bot.name(), guild = guild_id.get(), "skip: fila vazia");
+            debug!(
+                bot = self.bot.name(),
+                guild = guild_id.get(),
+                "skip: fila vazia"
+            );
             return Ok(false);
         }
         let cur = snap.first().cloned();
