@@ -413,17 +413,30 @@ pub async fn resolve_playlist(
     }
     let data: YtDlpMeta = serde_json::from_slice(&out.stdout).context("JSON inválido do yt-dlp")?;
     let title = data.title.clone().unwrap_or_else(|| "Playlist".into());
-    let tracks = data
-        .entries
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|e| normalize_entry(e, query, requested_by).map(|r| r.track))
-        .collect::<Vec<_>>();
+    let tracks = tracks_from_playlist(data, query, requested_by);
     anyhow::ensure!(
         !tracks.is_empty(),
         "Não encontrei faixas válidas para: {query}"
     );
     Ok(PlaylistMeta { title, tracks })
+}
+
+/// Extrai as faixas de um JSON de playlist (flat). Cada faixa recebe `query`
+/// derivada do seu próprio vídeo (watch?v=<id>), NUNCA a url da playlist —
+/// senão `start_current` resolveria a playlist inteira para toda faixa.
+fn tracks_from_playlist(data: YtDlpMeta, query: &str, requested_by: &str) -> Vec<Track> {
+    data.entries
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| {
+            normalize_entry(e, query, requested_by).map(|mut r| {
+                if !r.track.url.is_empty() {
+                    r.track.query = r.track.url.clone();
+                }
+                r.track
+            })
+        })
+        .collect()
 }
 
 pub async fn resolve_related(seed: &Track, requested_by: &str) -> Result<Vec<Track>> {
@@ -680,5 +693,33 @@ mod tests {
         assert_eq!(normalize_search_query("lofi", true), "scsearch1:lofi");
         assert_eq!(normalize_search_query("https://x", true), "https://x");
         assert_eq!(normalize_search_query("lofi", false), "lofi");
+    }
+
+    /// Bug real: playlist do YouTube — cada Track deve ter query distinta
+    /// (watch?v=<id>), nunca a url da playlist (senão start_current resolve
+    /// a playlist inteira para toda faixa e repete a 1ª).
+    #[test]
+    fn playlist_tracks_have_distinct_query_from_video_id() {
+        let fixture = include_str!("../tests/fixtures/youtube_playlist_flat.json");
+        let data: YtDlpMeta = serde_json::from_str(fixture).unwrap();
+        let playlist_url = "https://www.youtube.com/playlist?list=PL36603197F790AD81";
+        let tracks = tracks_from_playlist(data, playlist_url, "u");
+        assert!(tracks.len() >= 2, "fixture deve ter >= 2 faixas");
+        // Cada query deve ser a watch url do próprio vídeo, nunca a da playlist.
+        for t in &tracks {
+            assert!(
+                t.query.starts_with("https://www.youtube.com/watch?v="),
+                "query deve ser watch?v=<id>, veio: {}",
+                t.query
+            );
+            assert!(
+                !t.query.contains("list="),
+                "query NÃO pode ser a url da playlist: {}",
+                t.query
+            );
+        }
+        // Queries distintas (não pode repetir a 1ª faixa para todas).
+        let uniq: std::collections::HashSet<_> = tracks.iter().map(|t| t.query.clone()).collect();
+        assert_eq!(uniq.len(), tracks.len(), "queries devem ser distintas");
     }
 }
