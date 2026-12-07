@@ -118,6 +118,9 @@ enum DbCommand {
 #[derive(Debug, Clone)]
 pub struct Db {
     tx: Sender<DbCommand>,
+    /// JoinHandle do ator (compartilhado; usado só em teste para join real).
+    #[allow(dead_code)]
+    handle: std::sync::Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl Db {
@@ -136,7 +139,7 @@ impl Db {
         let path = path.to_path_buf();
         // `ready` propaga erro de abertura/schema antes de devolver o handle.
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("mystmusic-db".to_string())
             .spawn(move || {
                 let conn = match Connection::open(&path) {
@@ -315,7 +318,21 @@ impl Db {
         ready_rx
             .recv()
             .context("thread do banco morreu na inicialização")??;
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            handle: std::sync::Arc::new(std::sync::Mutex::new(Some(handle))),
+        })
+    }
+
+    /// Item 1 (teste): dropa o sender e espera o ator encerrar (join real),
+    /// sem dormir. Consome `self` — use quando não houver outros clones.
+    #[cfg(test)]
+    pub fn join_actor(self) {
+        drop(self.tx);
+        let h = self.handle.lock().unwrap().take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
     }
 
     /// Quantas das 3 tabelas esperadas existem. Deve ser 3.
@@ -488,9 +505,19 @@ impl Db {
 mod tests {
     use super::*;
 
+    /// Diretório temporário único por teste (nanos) — evita colisão entre
+    /// testes paralelos e entre execuções (item 9 do ANALISE.md).
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("mystmusic-{tag}-{nanos}"))
+    }
+
     #[tokio::test]
     async fn schema_creates_three_tables() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test-{}", std::process::id()));
+        let dir = unique_dir("schema");
         let db = Db::open(&dir.join("t.db")).unwrap();
         assert_eq!(db.table_count().await.unwrap(), 3);
         std::fs::remove_dir_all(&dir).ok();
@@ -498,10 +525,12 @@ mod tests {
 
     #[tokio::test]
     async fn reopens_existing_db_without_reset() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test2-{}", std::process::id()));
+        let dir = unique_dir("reopen");
         let p = dir.join("t.db");
         {
             let _db = Db::open(&p).unwrap();
+            // Espera o ator encerrar de verdade (join) antes de reabrir.
+            _db.join_actor();
         }
         let db = Db::open(&p).unwrap();
         assert_eq!(db.table_count().await.unwrap(), 3);
@@ -510,7 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_log_round_trip() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test3-{}", std::process::id()));
+        let dir = unique_dir("roundtrip");
         let db = Db::open(&dir.join("t.db")).unwrap();
         db.log_play(PlayLog {
             guild_id: "1".into(),
@@ -533,7 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_includes_started_and_success_excludes_failed() {
-        let dir = std::env::temp_dir().join(format!("mystmusic-test4-{}", std::process::id()));
+        let dir = unique_dir("history");
         let db = Db::open(&dir.join("t.db")).unwrap();
         for (q, st) in [
             ("started", "STARTED"),

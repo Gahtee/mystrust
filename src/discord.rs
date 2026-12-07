@@ -123,10 +123,12 @@ impl Handler {
 
     /// Canal onde o bot está (via songbird; `None` = fora de canal).
     async fn bot_voice_channel(ctx: &Context, guild_id: GuildId) -> Option<ChannelId> {
-        let sb = songbird::get(ctx).await?;
-        let call = sb.get(guild_id)?;
-        let guard = call.try_lock().ok()?;
-        guard.current_channel().map(|sc| ChannelId::new(sc.0.get()))
+        // Item (e): lê o canal do bot pelo cache de voice states (mesma fonte
+        // do /play), sem tomar o lock do Call (try_lock falhava sob start_current).
+        let bot_id = ctx.cache.current_user().id;
+        ctx.cache
+            .guild(guild_id)
+            .and_then(|g| g.voice_states.get(&bot_id).and_then(|v| v.channel_id))
     }
 
     async fn handle_command(&self, ctx: &Context, msg: &Message) -> bool {
@@ -1226,12 +1228,36 @@ impl Handler {
         };
         match custom_id.as_str() {
             "btn_skip" => {
+                // Item (a): nunca ignorar em silêncio — se vc None, warn + efêmero.
+                let Some(vc) = author_vc.or(bot_vc) else {
+                    warn!(
+                        bot = self.bot.name(),
+                        guild = guild_id.get(),
+                        "btn_skip: sem canal de voz (author_vc/bot_vc None)"
+                    );
+                    let _ = comp
+                        .create_response(
+                            &ctx.http,
+                            CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new()
+                                    .content("❌ Não estou em canal de voz.")
+                                    .ephemeral(true),
+                            ),
+                        )
+                        .await;
+                    return;
+                };
                 let _ = comp
                     .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
                     .await;
-                let vc = author_vc.or(bot_vc);
-                if let Some(vc) = vc {
-                    let _ = engine.skip(guild_id, vc, comp.channel_id).await;
+                // Item (b): erro do skip vira warn + mensagem (não `let _ =`).
+                if let Err(e) = engine.skip(guild_id, vc, comp.channel_id).await {
+                    warn!(
+                        bot = self.bot.name(),
+                        guild = guild_id.get(),
+                        "btn_skip falhou: {e:#}"
+                    );
+                    let _ = comp.channel_id.say(&ctx.http, format!("❌ {e:#}")).await;
                 }
             }
             "btn_stop" => {

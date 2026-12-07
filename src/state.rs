@@ -76,16 +76,19 @@ impl PlaybackState {
         PlaybackKey { bot, guild_id }
     }
 
-    /// Enfileira no fim, respeitando o limite de 500. Retorna a posição (1-based).
+    /// Enfileira no fim, respeitando o limite de 500. Retorna
+    /// `Some((posição 1-based, was_empty))` — `was_empty` é lido sob o MESMO
+    /// lock, atomicamente (item 4: só um `play` concorrente vê `true`).
     /// `None` = fila cheia.
-    pub fn push(&self, bot: BotId, guild_id: u64, track: Track) -> Option<usize> {
+    pub fn push(&self, bot: BotId, guild_id: u64, track: Track) -> Option<(usize, bool)> {
         let mut map = self.inner.lock().expect("playback mutex envenenado");
         let entry = map.entry(Self::key(bot, guild_id)).or_default();
         if entry.queue.len() >= MAX_QUEUE {
             return None;
         }
+        let was_empty = entry.queue.is_empty();
         entry.queue.push_back(track);
-        Some(entry.queue.len())
+        Some((entry.queue.len(), was_empty))
     }
 
     /// Remove e devolve a faixa atual (`queue[0]`).

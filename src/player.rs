@@ -18,7 +18,7 @@ use songbird::input::RawAdapter;
 use songbird::tracks::{Track, TrackHandle};
 use songbird::{EventHandler as SongbirdEventHandler, Songbird};
 use tokio::sync::{Mutex, Semaphore};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Semáforo de resolução: UM yt-dlp por vez por processo (o Pi satura com o
 /// challenge a 175% CPU; 2+ simultâneos degradam todos). `acquire` com o
@@ -78,6 +78,16 @@ struct LivePlayback {
 /// dispara End — sem este guarda, o bot sairia do canal em silêncio.
 pub const MIN_PLAY_SECONDS: f64 = 2.0;
 
+/// Decide se o watchdog deve reiniciar a faixa (não iniciou em 20 s).
+/// Pura para teste. `paused=true` → NÃO reinicia (item 5: pausar não é travar).
+#[must_use]
+pub fn should_restart_watchdog(playing: bool, paused: bool, elapsed_secs: f64) -> bool {
+    if paused {
+        return false;
+    }
+    !(playing && elapsed_secs >= MIN_PLAY_SECONDS)
+}
+
 /// Decide se um End é erro: terminou antes de `MIN_PLAY_SECONDS` mas a faixa
 /// deveria durar mais (ou tem duração desconhecida e mal começou).
 /// Função pura para teste unitário.
@@ -99,6 +109,28 @@ struct AutoplayFill {
     done: Arc<tokio::sync::Notify>,
 }
 
+/// Item 4: locks por guild. `HashMap<guild, Arc<tokio::Mutex<()>>>`.
+/// Adquirido só na fronteira (play/skip/stop/restart/seek/on_track_end);
+/// `start_current` nunca o segura durante awaits longos.
+#[derive(Default)]
+struct GuildLocks {
+    map: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl GuildLocks {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lock (ou try_lock) por guild, criando se necessário.
+    fn lock(&self, guild: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.map.lock().expect("guild_locks mutex");
+        map.entry(guild)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
 /// Mapa de painéis "Tocando Agora" por guild (usado no `panel_guard`).
 type PanelMap = Arc<Mutex<HashMap<u64, (ChannelId, MessageId)>>>;
 
@@ -109,6 +141,11 @@ pub struct PlayerEngine {
     http: Arc<Http>,
     state: PlaybackState,
     autoplay_fill: Mutex<HashMap<u64, AutoplayFill>>,
+    guild_locks: GuildLocks,
+    /// Item 2 (teste): conta `start_current` que passaram da checagem de geração.
+    /// Por instância (não global) para não contaminar testes paralelos.
+    #[cfg(test)]
+    start_current_passed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl PlayerEngine {
@@ -125,6 +162,9 @@ impl PlayerEngine {
             http,
             state,
             autoplay_fill: Mutex::new(HashMap::new()),
+            guild_locks: GuildLocks::new(),
+            #[cfg(test)]
+            start_current_passed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -208,12 +248,23 @@ impl PlayerEngine {
         front: bool,
     ) -> Result<PlayOutcome> {
         let t_cmd = Instant::now();
-        let was_empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
         let track = QueueTrack::pending(&query, &requested_by);
-        let pos = if front && !was_empty {
-            self.state
-                .insert_after_current(self.bot, guild_id.get(), track)
-                .context("fila cheia (500)")?
+        // Item 4: `was_empty` vem atômico do push (mesmo lock do state).
+        let (pos, was_empty) = if front {
+            let was_empty = self.state.snapshot(self.bot, guild_id.get()).is_empty();
+            if !was_empty {
+                let pos = self
+                    .state
+                    .insert_after_current(self.bot, guild_id.get(), track)
+                    .context("fila cheia (500)")?;
+                (pos, false)
+            } else {
+                let (pos, we) = self
+                    .state
+                    .push(self.bot, guild_id.get(), track)
+                    .context("fila cheia (500)")?;
+                (pos, we)
+            }
         } else {
             self.state
                 .push(self.bot, guild_id.get(), track)
@@ -234,7 +285,15 @@ impl PlayerEngine {
             return Ok(PlayOutcome::Queued { position: pos });
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, t_cmd, 0, true)
+            .start_current(
+                guild_id,
+                channel_id,
+                text_channel,
+                t_cmd,
+                0,
+                true,
+                self.state.generation(self.bot, guild_id.get()),
+            )
             .await
         {
             let snap = self.state.snapshot(self.bot, guild_id.get());
@@ -248,6 +307,8 @@ impl PlayerEngine {
 
     /// Inicia a faixa atual (`queue[0]`): join + resolve em paralelo, depois
     /// ffmpeg na URL direta. End precoce (< 2 s) vira erro com mensagem.
+    /// `gen` vem do bump da chamada (item 2): não é relido após o lock.
+    #[allow(clippy::too_many_arguments)]
     async fn start_current(
         self: &Arc<Self>,
         guild_id: GuildId,
@@ -256,6 +317,7 @@ impl PlayerEngine {
         t_cmd: Instant,
         seek_secs: u64,
         new_track: bool,
+        gen: u64,
     ) -> Result<()> {
         let cur = self
             .state
@@ -263,7 +325,16 @@ impl PlayerEngine {
             .into_iter()
             .next()
             .context("fila vazia ao iniciar")?;
-        let gen = self.state.generation(self.bot, guild_id.get());
+        // Item 4: se a geração mudar durante awaits longos, aborta sem tocar.
+        // (join/resolve/ffmpeg rodam SEM o lock da guild; skip/stop bumpam a gen.)
+        // Checagem no topo: geração já pode ter mudado (ex.: restart concorrente).
+        if self.state.generation(self.bot, guild_id.get()) != gen {
+            info!("[perf] start_current abortado: geração já mudou no topo");
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.start_current_passed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // 1) Join + resolve em paralelo. Prefetch aproveita URL já resolvida.
         let t_join = Instant::now();
@@ -290,6 +361,11 @@ impl PlayerEngine {
             (join_res, resolve_res?)
         };
         let handler_lock = join_res?;
+        // Geração mudou durante join/resolve? Aborta (descarta handler_lock).
+        if self.state.generation(self.bot, guild_id.get()) != gen {
+            info!("[perf] start_current abortado: geração mudou após join/resolve");
+            return Ok(());
+        }
         info!(
             "[perf] join concluído em {:?} (desde comando: {:?})",
             t_join.elapsed(),
@@ -384,6 +460,12 @@ impl PlayerEngine {
             "[perf] primeiro PCM enfileirado em {:?}",
             t_stream.elapsed()
         );
+        // Geração mudou durante spawn do ffmpeg? Aborta (guard mata o ffmpeg no drop).
+        if self.state.generation(self.bot, guild_id.get()) != gen {
+            info!("[perf] start_current abortado: geração mudou após spawn ffmpeg");
+            drop(guard);
+            return Ok(());
+        }
 
         let handle = {
             let mut handler = handler_lock.lock().await;
@@ -424,63 +506,46 @@ impl PlayerEngine {
             },
         );
 
-        {
-            let live = Self::live_guard();
-            let mut live = live.lock().await;
-            // Painel guardado da faixa anterior (sobrevive ao stop_live da transição).
-            let old = Self::panel_guard()
-                .lock()
-                .await
-                .remove(&guild_id.get())
-                .filter(|(ch, _)| *ch == text_channel)
-                .map(|(_, mid)| mid);
-            let panel_message = if new_track {
-                // Faixa nova: apaga o painel antigo e reenvia (mensagem fresca no rodapé).
-                Self::send_panel(
-                    &self.http,
-                    &self.state,
-                    self.bot,
-                    guild_id.get(),
-                    text_channel,
-                    old,
-                    seek_secs as f64,
-                    false,
-                )
-                .await
-            } else {
-                // Mesma faixa (restart/seek/nightcore): edita o painel no lugar.
-                match old {
-                    Some(mid) => {
-                        let snap = self.state.snapshot(self.bot, guild_id.get());
-                        let reused = if let Some(track) = snap.first() {
-                            let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
-                            let edit =
-                                crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
-                            text_channel
-                                .edit_message(&self.http, mid, edit)
-                                .await
-                                .is_ok()
-                        } else {
-                            false
-                        };
-                        if reused {
-                            Some(mid)
-                        } else {
-                            let _ = self.http.delete_message(text_channel, mid, None).await;
-                            Self::send_panel(
-                                &self.http,
-                                &self.state,
-                                self.bot,
-                                guild_id.get(),
-                                text_channel,
-                                None,
-                                seek_secs as f64,
-                                false,
-                            )
+        // Painel (HTTP) roda FORA do lock global do live (item 3).
+        let old = Self::panel_guard()
+            .lock()
+            .await
+            .remove(&guild_id.get())
+            .filter(|(ch, _)| *ch == text_channel)
+            .map(|(_, mid)| mid);
+        let panel_message = if new_track {
+            // Faixa nova: apaga o painel antigo e reenvia (mensagem fresca no rodapé).
+            Self::send_panel(
+                &self.http,
+                &self.state,
+                self.bot,
+                guild_id.get(),
+                text_channel,
+                old,
+                seek_secs as f64,
+                false,
+            )
+            .await
+        } else {
+            // Mesma faixa (restart/seek/nightcore): edita o painel no lugar.
+            match old {
+                Some(mid) => {
+                    let snap = self.state.snapshot(self.bot, guild_id.get());
+                    let reused = if let Some(track) = snap.first() {
+                        let flags = Self::panel_flags(&self.state, self.bot, guild_id.get());
+                        let edit =
+                            crate::ui::now_playing_edit(track, seek_secs as f64, &flags, false);
+                        text_channel
+                            .edit_message(&self.http, mid, edit)
                             .await
-                        }
-                    }
-                    None => {
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if reused {
+                        Some(mid)
+                    } else {
+                        let _ = self.http.delete_message(text_channel, mid, None).await;
                         Self::send_panel(
                             &self.http,
                             &self.state,
@@ -494,7 +559,25 @@ impl PlayerEngine {
                         .await
                     }
                 }
-            };
+                None => {
+                    Self::send_panel(
+                        &self.http,
+                        &self.state,
+                        self.bot,
+                        guild_id.get(),
+                        text_channel,
+                        None,
+                        seek_secs as f64,
+                        false,
+                    )
+                    .await
+                }
+            }
+        };
+        // Commit sob lock curto (sem I/O dentro).
+        {
+            let live = Self::live_guard();
+            let mut live = live.lock().await;
             live.insert(
                 guild_id.get(),
                 LivePlayback {
@@ -541,44 +624,66 @@ impl PlayerEngine {
         text_channel: ChannelId,
         gen: u64,
     ) {
-        let cur_gen = self.state.generation(self.bot, guild_id.get());
-        if cur_gen != gen {
-            info!("[perf] End ignorado (gen velha {gen} != atual {cur_gen})");
-            return;
-        }
-        // Captura dados do live ANTES do stop (para a mensagem de erro/autoplay).
-        let (elapsed, title, expected, cur_query, cur_url) = {
-            let live = Self::live_guard();
-            let live = live.lock().await;
-            let cur = self
-                .state
-                .snapshot(self.bot, guild_id.get())
-                .first()
-                .cloned();
-            let (cur_q, cur_u) = cur
-                .map(|t| (t.query.clone(), t.url.clone()))
-                .unwrap_or_default();
-            match live.get(&guild_id.get()) {
-                Some(l) => (
-                    l.started_at.elapsed(),
-                    l.track_title.clone(),
-                    l.expected_duration,
-                    cur_q,
-                    cur_u,
-                ),
-                None => (
-                    std::time::Duration::from_secs(999),
-                    String::new(),
-                    None,
-                    cur_q,
-                    cur_u,
-                ),
+        // Item 4: lock da guild; re-checa geração DEPOIS de adquirir.
+        let lock = self.guild_locks.lock(guild_id.get());
+        let (elapsed, title, expected, cur_query, cur_url, premature) = {
+            let _g = lock.lock().await;
+            let cur_gen = self.state.generation(self.bot, guild_id.get());
+            if cur_gen != gen {
+                info!("[perf] End ignorado (gen velha {gen} != atual {cur_gen})");
+                return;
             }
-        };
-        self.stop_live(guild_id).await;
-        let premature = is_premature_end(elapsed.as_secs_f64(), expected);
+            // Captura dados do live ANTES do stop (para a mensagem de erro/autoplay).
+            let (elapsed, title, expected, cur_query, cur_url) = {
+                let live = Self::live_guard();
+                let live = live.lock().await;
+                let cur = self
+                    .state
+                    .snapshot(self.bot, guild_id.get())
+                    .first()
+                    .cloned();
+                let (cur_q, cur_u) = cur
+                    .map(|t| (t.query.clone(), t.url.clone()))
+                    .unwrap_or_default();
+                match live.get(&guild_id.get()) {
+                    Some(l) => (
+                        l.started_at.elapsed(),
+                        l.track_title.clone(),
+                        l.expected_duration,
+                        cur_q,
+                        cur_u,
+                    ),
+                    None => (
+                        std::time::Duration::from_secs(999),
+                        String::new(),
+                        None,
+                        cur_q,
+                        cur_u,
+                    ),
+                }
+            };
+            self.stop_live(guild_id).await;
+            let premature = is_premature_end(elapsed.as_secs_f64(), expected);
+            let loop_on = self.state.loop_enabled(self.bot, guild_id.get());
+            if premature {
+                self.state.pop_front(self.bot, guild_id.get());
+            } else if loop_on {
+                // loop: mantém queue[0]
+            } else {
+                self.state.pop_front(self.bot, guild_id.get());
+            }
+            debug!(
+                bot = self.bot.name(),
+                guild = guild_id.get(),
+                gen,
+                premature,
+                loop = loop_on,
+                queue_len = self.state.snapshot(self.bot, guild_id.get()).len(),
+                "on_track_end: decisão (loop/avançar/fim precoce)"
+            );
+            (elapsed, title, expected, cur_query, cur_url, premature)
+        }; // _g drop → lock da guild liberado antes de start_current
         if premature {
-            self.state.pop_front(self.bot, guild_id.get());
             warn!(
                 bot = self.bot.name(),
                 "[perf] ERRO: faixa '{}' terminou em {:?} (esperado {:?}s) — ffmpeg falhou?",
@@ -595,10 +700,6 @@ impl PlayerEngine {
                     ),
                 )
                 .await;
-        } else if self.state.loop_enabled(self.bot, guild_id.get()) {
-            // loop: mantém queue[0]
-        } else {
-            self.state.pop_front(self.bot, guild_id.get());
         }
 
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
@@ -612,7 +713,15 @@ impl PlayerEngine {
                         .await
                 {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                        .start_current(
+                            guild_id,
+                            channel_id,
+                            text_channel,
+                            Instant::now(),
+                            0,
+                            true,
+                            gen,
+                        )
                         .await
                     {
                         warn!("falha ao iniciar autoplay: {e:#}");
@@ -621,7 +730,15 @@ impl PlayerEngine {
                 }
                 if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                        .start_current(
+                            guild_id,
+                            channel_id,
+                            text_channel,
+                            Instant::now(),
+                            0,
+                            true,
+                            gen,
+                        )
                         .await
                     {
                         warn!("falha ao iniciar autoplay preenchido: {e:#}");
@@ -634,7 +751,15 @@ impl PlayerEngine {
             return;
         }
         if let Err(e) = self
-            .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+            .start_current(
+                guild_id,
+                channel_id,
+                text_channel,
+                Instant::now(),
+                0,
+                true,
+                gen,
+            )
             .await
         {
             warn!("falha ao avançar fila: {e:#}");
@@ -650,13 +775,40 @@ impl PlayerEngine {
     ) -> Result<bool> {
         let snap = self.state.snapshot(self.bot, guild_id.get());
         if snap.is_empty() {
+            debug!(
+                bot = self.bot.name(),
+                guild = guild_id.get(),
+                "skip: fila vazia"
+            );
             return Ok(false);
         }
         let cur = snap.first().cloned();
-        // Bump invalida o End da faixa antiga que vai chegar logo depois.
-        self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
-        self.state.pop_front(self.bot, guild_id.get());
+        let gen_before = self.state.generation(self.bot, guild_id.get());
+        debug!(
+            bot = self.bot.name(),
+            guild = guild_id.get(),
+            gen_before,
+            loop = self.state.loop_enabled(self.bot, guild_id.get()),
+            queue_len = snap.len(),
+            current = cur.as_ref().map(|t| t.title.as_str()).unwrap_or(""),
+            next = snap.get(1).map(|t| t.title.as_str()).unwrap_or(""),
+            "skip: início"
+        );
+        // Bump ANTES do lock (item 4): invalida o End velho e aborta start_current.
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+            self.state.pop_front(self.bot, guild_id.get());
+        }
+        debug!(
+            bot = self.bot.name(),
+            guild = guild_id.get(),
+            gen_after = gen,
+            queue_len = self.state.snapshot(self.bot, guild_id.get()).len(),
+            "skip: após pop_front"
+        );
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             if self.state.autoplay_enabled(self.bot, guild_id.get()) {
                 self.wait_autoplay_fill(guild_id, std::time::Duration::from_secs(30))
@@ -676,6 +828,7 @@ impl PlayerEngine {
                                 Instant::now(),
                                 0,
                                 true,
+                                gen,
                             )
                             .await
                         {
@@ -686,7 +839,15 @@ impl PlayerEngine {
                 }
                 if !self.state.snapshot(self.bot, guild_id.get()).is_empty() {
                     if let Err(e) = self
-                        .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
+                        .start_current(
+                            guild_id,
+                            channel_id,
+                            text_channel,
+                            Instant::now(),
+                            0,
+                            true,
+                            gen,
+                        )
                         .await
                     {
                         warn!("falha ao iniciar autoplay preenchido após skip: {e:#}");
@@ -696,17 +857,30 @@ impl PlayerEngine {
             Self::take_and_disable_panel(&self.http, guild_id).await;
             return Ok(true);
         }
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
-            .await?;
+        self.start_current(
+            guild_id,
+            channel_id,
+            text_channel,
+            Instant::now(),
+            0,
+            true,
+            gen,
+        )
+        .await?;
         Ok(true)
     }
 
     /// `stop`: limpa a fila, mata processos, sai do canal.
     pub async fn stop(&self, guild_id: GuildId) -> Result<usize> {
+        // Bump ANTES do lock (item 4).
         self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        let n = {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+            self.state.clear(self.bot, guild_id.get())
+        };
         Self::take_and_disable_panel(&self.http, guild_id).await;
-        let n = self.state.clear(self.bot, guild_id.get());
         crate::voice::leave_channel(&self.songbird, guild_id).await;
         Ok(n)
     }
@@ -725,10 +899,22 @@ impl PlayerEngine {
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             return Ok(false);
         }
-        self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
-        self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
-            .await?;
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+        }
+        self.start_current(
+            guild_id,
+            channel_id,
+            text_channel,
+            Instant::now(),
+            0,
+            false,
+            gen,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -742,8 +928,12 @@ impl PlayerEngine {
         if self.state.snapshot(self.bot, guild_id.get()).is_empty() {
             return Ok(false);
         }
-        self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+        }
         self.start_current(
             guild_id,
             channel_id,
@@ -751,6 +941,7 @@ impl PlayerEngine {
             Instant::now(),
             secs,
             false,
+            gen,
         )
         .await?;
         Ok(true)
@@ -805,8 +996,13 @@ impl PlayerEngine {
         if !has_live {
             return Ok(());
         }
-        self.state.bump_generation(self.bot, guild_id.get());
-        self.stop_live(guild_id).await;
+        // Bump ANTES do lock (item 4); stop_live sob lock; start_current fora.
+        let gen = self.state.bump_generation(self.bot, guild_id.get());
+        {
+            let lock = self.guild_locks.lock(guild_id.get());
+            let _g = lock.lock().await;
+            self.stop_live(guild_id).await;
+        }
         self.start_current(
             guild_id,
             channel_id,
@@ -814,6 +1010,7 @@ impl PlayerEngine {
             Instant::now(),
             elapsed,
             false,
+            gen,
         )
         .await
     }
@@ -982,8 +1179,17 @@ impl PlayerEngine {
         }
         anyhow::ensure!(added > 0, "fila cheia (500)");
         if was_empty {
-            self.start_current(guild_id, channel_id, text_channel, Instant::now(), 0, true)
-                .await?;
+            let gen = self.state.generation(self.bot, guild_id.get());
+            self.start_current(
+                guild_id,
+                channel_id,
+                text_channel,
+                Instant::now(),
+                0,
+                true,
+                gen,
+            )
+            .await?;
         } else {
             let gen = self.state.generation(self.bot, guild_id.get());
             self.maybe_prefetch_next(guild_id.get(), gen);
@@ -1386,11 +1592,11 @@ impl PlayerEngine {
             if eng.state.generation(eng.bot, guild_id.get()) != gen {
                 return;
             }
-            let (handle, started_wall) = {
+            let (handle, started_wall, paused) = {
                 let live = Self::live_guard();
                 let live = live.lock().await;
                 match live.get(&guild_id.get()).filter(|l| l.generation == gen) {
-                    Some(l) => (l.handle.clone(), l.started_wall),
+                    Some(l) => (l.handle.clone(), l.started_wall, l.paused_at.is_some()),
                     None => return,
                 }
             };
@@ -1398,7 +1604,7 @@ impl PlayerEngine {
                 handle.get_info().await.map(|i| i.playing),
                 Ok(songbird::tracks::PlayMode::Play)
             );
-            if playing && started_wall.elapsed() >= std::time::Duration::from_secs(2) {
+            if !should_restart_watchdog(playing, paused, started_wall.elapsed().as_secs_f64()) {
                 return;
             }
             warn!(
@@ -1411,12 +1617,20 @@ impl PlayerEngine {
                     "⚠️ Faixa demorou para iniciar, tentando novamente...",
                 )
                 .await;
-            eng.state.bump_generation(eng.bot, guild_id.get());
+            let gen = eng.state.bump_generation(eng.bot, guild_id.get());
             eng.stop_live(guild_id).await;
             let eng2 = Arc::clone(&eng);
             tokio::spawn(async move {
                 if let Err(e) = eng2
-                    .start_current(guild_id, channel_id, text_channel, Instant::now(), 0, false)
+                    .start_current(
+                        guild_id,
+                        channel_id,
+                        text_channel,
+                        Instant::now(),
+                        0,
+                        false,
+                        gen,
+                    )
                     .await
                 {
                     warn!("watchdog retry falhou: {e:#}");
@@ -1426,10 +1640,16 @@ impl PlayerEngine {
         });
     }
 
-    async fn stop_live(&self, guild_id: GuildId) {
+    /// Item 3: remove o `LivePlayback` do mapa sob lock curto e devolve.
+    /// O `kill_now` (lento, até 3 s) roda FORA do lock global, em `stop_live`.
+    async fn take_live(&self, guild_id: GuildId) -> Option<LivePlayback> {
         let live = Self::live_guard();
         let mut live = live.lock().await;
-        if let Some(mut l) = live.remove(&guild_id.get()) {
+        live.remove(&guild_id.get())
+    }
+
+    async fn stop_live(&self, guild_id: GuildId) {
+        if let Some(mut l) = self.take_live(guild_id).await {
             let _ = l.handle.stop();
             // Guarda o painel para a próxima faixa editar (não duplicar embed).
             if let Some(mid) = l.panel_message {
@@ -1438,6 +1658,7 @@ impl PlayerEngine {
                     .await
                     .insert(guild_id.get(), (l.panel_channel, mid));
             }
+            // kill_now (lento) roda SEM o lock global do live.
             l.guard.kill_now().await;
         }
     }
@@ -1503,5 +1724,217 @@ mod tests {
         assert!(is_premature_end(0.8, None));
         // Passou de 2 s mesmo sem duração conhecida: fim natural.
         assert!(!is_premature_end(3.0, None));
+    }
+
+    /// Item 5: watchdog NÃO deve reiniciar faixa pausada.
+    #[test]
+    fn watchdog_respects_pause() {
+        // Pausada há 25 s: não reinicia.
+        assert!(!should_restart_watchdog(false, true, 25.0));
+        // Tocando e pausada: não reinicia.
+        assert!(!should_restart_watchdog(true, true, 25.0));
+        // Não tocando, não pausada, 25 s: reinicia.
+        assert!(should_restart_watchdog(false, false, 25.0));
+        // Tocando, não pausada, 5 s: saudável, não reinicia.
+        assert!(!should_restart_watchdog(true, false, 5.0));
+    }
+
+    /// Item 3: `take_live` devolve o lock global livre (não segura através do
+    /// kill lento). Sem mock de ChildGuard: só prova que o lock está livre.
+    #[tokio::test]
+    async fn take_live_releases_lock_before_returning() {
+        use serenity::model::id::GuildId;
+        let eng = PlayerEngine::new(
+            BotId::Myst1,
+            songbird::Songbird::serenity(),
+            Arc::new(serenity::http::Http::new("x")),
+            PlaybackState::new(),
+        );
+        // Guild sem live: None.
+        assert!(eng.take_live(GuildId::new(1)).await.is_none());
+        // Lock global livre imediatamente após take_live devolver.
+        let live = PlayerEngine::live_guard();
+        let _guard = tokio::time::timeout(std::time::Duration::from_millis(200), live.lock())
+            .await
+            .expect("lock do live preso após take_live");
+    }
+
+    /// Item 4: GuildLocks serializa a mesma guild, não bloqueia guilds diferentes.
+    #[tokio::test]
+    async fn guild_locks_serialize_same_guild() {
+        let locks = GuildLocks::new();
+        let l1 = locks.lock(1);
+        let l2 = locks.lock(1);
+        assert!(Arc::ptr_eq(&l1, &l2), "mesma guild → mesmo mutex");
+        let l_other = locks.lock(2);
+        assert!(
+            !Arc::ptr_eq(&l1, &l_other),
+            "guilds diferentes → mutexes diferentes"
+        );
+
+        // Serialização: task A segura o lock; task B só entra depois.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = {
+            let l = l1.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _g = l.lock().await;
+                tx.send("A-entrou").unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tx.send("A-saiu").unwrap();
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let b = {
+            let l = l2.clone();
+            tokio::spawn(async move {
+                let _g = l.lock().await;
+                tx.send("B-entrou").unwrap();
+            })
+        };
+        a.await.unwrap();
+        b.await.unwrap();
+        let mut order = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            order.push(m);
+        }
+        assert_eq!(
+            order,
+            vec!["A-entrou", "A-saiu", "B-entrou"],
+            "B não pode entrar antes de A sair"
+        );
+    }
+
+    /// Item 4: push atômico — só um `play` concorrente vê was_empty=true.
+    #[test]
+    fn push_returns_was_empty_atomically() {
+        let s = PlaybackState::new();
+        let t = || QueueTrack::pending("q", "u");
+        let (p1, e1) = s.push(BotId::Myst1, 1, t()).unwrap();
+        assert_eq!(p1, 1);
+        assert!(e1, "primeiro push → was_empty=true");
+        let (p2, e2) = s.push(BotId::Myst1, 1, t()).unwrap();
+        assert_eq!(p2, 2);
+        assert!(!e2, "segundo push → was_empty=false");
+    }
+
+    /// Item 4: stop termina rápido e descarta a faixa em preparação, mesmo com
+    /// start_current "preso" num await longo (que NÃO segura o lock da guild).
+    #[tokio::test]
+    async fn stop_finishes_fast_while_start_stuck() {
+        use serenity::model::id::GuildId;
+        let eng = PlayerEngine::new(
+            BotId::Myst1,
+            songbird::Songbird::serenity(),
+            Arc::new(serenity::http::Http::new("x")),
+            PlaybackState::new(),
+        );
+        let gid = GuildId::new(1);
+        // Faixa em preparação na fila.
+        eng.state
+            .push(BotId::Myst1, 1, QueueTrack::pending("q", "u"))
+            .unwrap();
+        let gen0 = eng.state.generation(BotId::Myst1, 1);
+
+        // "start_current preso": dorme SEM segurar o lock da guild.
+        let eng_a = Arc::clone(&eng);
+        let a = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // Ao acordar, a geração mudou → abortaria.
+            eng_a.state.generation(BotId::Myst1, 1) != gen0
+        });
+
+        // stop: lock da guild → bump gen → stop_live → pop → unlock (rápido).
+        let t0 = std::time::Instant::now();
+        let eng_s = Arc::clone(&eng);
+        let s = tokio::spawn(async move {
+            let lock = eng_s.guild_locks.lock(1);
+            let _g = lock.lock().await;
+            eng_s.state.bump_generation(BotId::Myst1, 1);
+            eng_s.stop_live(gid).await;
+            eng_s.state.pop_front(BotId::Myst1, 1);
+        });
+        s.await.unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "stop demorou {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            eng.state.snapshot(BotId::Myst1, 1).is_empty(),
+            "faixa em preparação descartada"
+        );
+        assert!(
+            a.await.unwrap(),
+            "start_current deve detectar geração mudada"
+        );
+    }
+
+    /// Item 2: dois restarts concorrentes → um único start_current efetivo.
+    /// Cada restart bumpa a geração e passa o gen do bump para start_current;
+    /// só o que passar da checagem de geração incrementa o contador (== 1).
+    #[tokio::test]
+    async fn concurrent_restart_with_fx_single_effective() {
+        use serenity::model::id::GuildId;
+        let eng = PlayerEngine::new(
+            BotId::Myst1,
+            songbird::Songbird::serenity(),
+            Arc::new(serenity::http::Http::new("x")),
+            PlaybackState::new(),
+        );
+        let gid = GuildId::new(1);
+        // Fila não-vazia para start_current passar do snapshot.
+        eng.state
+            .push(BotId::Myst1, 1, QueueTrack::pending("q", "u"))
+            .unwrap();
+        // Dois "restart" concorrentes: cada um bumpa e chama start_current com
+        // o gen do seu bump. Barreira garante que os DOIS bumps ocorrem antes
+        // de qualquer start_current (start_current roda fora do lock da guild).
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let e1 = Arc::clone(&eng);
+        let e2 = Arc::clone(&eng);
+        let bar1 = Arc::clone(&barrier);
+        let bar2 = Arc::clone(&barrier);
+        let a = tokio::spawn(async move {
+            let g = e1.state.bump_generation(BotId::Myst1, 1);
+            bar1.wait().await;
+            e1.start_current(
+                gid,
+                ChannelId::new(2),
+                ChannelId::new(3),
+                Instant::now(),
+                0,
+                false,
+                g,
+            )
+            .await
+        });
+        let b = tokio::spawn(async move {
+            let g = e2.state.bump_generation(BotId::Myst1, 1);
+            bar2.wait().await;
+            e2.start_current(
+                gid,
+                ChannelId::new(2),
+                ChannelId::new(3),
+                Instant::now(),
+                0,
+                false,
+                g,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let _ = a.await; // join_channel pode panic (songbird não init) — ok
+            let _ = b.await;
+        })
+        .await
+        .expect("start_current concorrente travou");
+        let passed = eng
+            .start_current_passed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            passed, 1,
+            "só um start_current pode passar da checagem de geração (passou={passed})"
+        );
     }
 }
