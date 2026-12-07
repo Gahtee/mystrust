@@ -35,6 +35,8 @@ pub fn get_plist_view(msg: MessageId) -> Option<(String, String)> {
 pub struct PanelFlags {
     pub autoplay: bool,
     pub loop_enabled: bool,
+    pub bass_db: f32,
+    pub nightcore: f32,
 }
 
 pub fn now_playing_embed(track: &Track, elapsed_secs: f64, flags: &PanelFlags) -> CreateEmbed {
@@ -63,12 +65,18 @@ pub fn now_playing_embed(track: &Track, elapsed_secs: f64, flags: &PanelFlags) -
     } else {
         track.requested_by.clone()
     };
-    let mut extras = Vec::new();
+    let mut extras: Vec<String> = Vec::new();
     if flags.autoplay {
-        extras.push("📻 Autoplay ON");
+        extras.push("📻 Autoplay ON".to_string());
     }
     if flags.loop_enabled {
-        extras.push("🔂 Loop ON");
+        extras.push("🔂 Loop ON".to_string());
+    }
+    if flags.bass_db > 0.0 {
+        extras.push(format!("🎚️ Bass {:.1}dB", flags.bass_db));
+    }
+    if (flags.nightcore - 1.0).abs() > f32::EPSILON {
+        extras.push(format!("⚡ Nightcore {:.2}x", flags.nightcore));
     }
     let footer = if extras.is_empty() {
         "MystMusic • Controle pelos botões abaixo".to_string()
