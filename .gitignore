@@ -6,3 +6,5 @@ db/
 !.env.myst2.example
 cookies.txt
 .env.spike
+.agents/
+skills-lock.json
